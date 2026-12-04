@@ -5,6 +5,7 @@
 
 pub mod canvas;
 pub mod js;
+pub mod logging;
 pub mod platform;
 pub mod script_thread;
 pub mod task;

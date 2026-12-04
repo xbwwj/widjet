@@ -15,7 +15,7 @@ use std::{
     rc::Rc,
 };
 
-use log::{error, info};
+use log::{debug, error, info, trace, warn};
 use rquickjs::{
     Class, Context, Ctx, Exception, Function, JsLifetime, Object, Persistent, Value, class::Trace,
     function::{Opt, Rest},
@@ -114,9 +114,21 @@ fn install_runtime<'js>(
     Class::<ImageData>::define(&global).expect("failed to define ImageData");
     Class::<TextMetrics>::define(&global).expect("failed to define TextMetrics");
 
-    let log = Function::new(ctx.clone(), |message: String| {
-        info!("{message}");
-    })
+    // The script writes into the same log as the host, so a single file
+    // tells the whole story of a run. The level comes from the console
+    // method the script called.
+    let log = Function::new(
+        ctx.clone(),
+        |level: String, message: String| {
+            match level.as_str() {
+                "error" => error!("[script] {message}"),
+                "warn" => warn!("[script] {message}"),
+                "debug" => debug!("[script] {message}"),
+                "trace" => trace!("[script] {message}"),
+                _ => info!("[script] {message}"),
+            }
+        },
+    )
     .expect("failed to create console host function");
     global
         .set("__widjet_log", log)
@@ -172,7 +184,7 @@ fn install_timers<'js>(
                 } else {
                     Function::new(callback_ctx.clone(), move || {
                         if let Err(error) = function.call::<_, ()>((arguments.clone(),)) {
-                            error!("widjet: timer callback failed: {error}");
+                            error!("the timer callback failed: {error}");
                         }
                     })?
                 };

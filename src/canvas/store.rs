@@ -1,5 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
+use log::debug;
+
 use super::{
     CanvasCommand, CanvasId, CanvasOwner, ImageSource, Size, Snapshot, TextMetrics, WidgetId,
     target::{CanvasTarget, VelloCpuTarget},
@@ -39,6 +41,7 @@ impl CanvasStore {
     pub fn create(&mut self, size: Size, owner: CanvasOwner) -> CanvasId {
         let id = CanvasId(self.next_id);
         self.next_id += 1;
+        debug!("created canvas {id} ({}x{})", size.width, size.height);
         self.canvases.insert(
             id,
             CanvasEntry {
@@ -55,6 +58,7 @@ impl CanvasStore {
     }
 
     pub fn destroy(&mut self, id: CanvasId) {
+        debug!("destroyed canvas {id}");
         self.canvases.remove(&id);
     }
 
@@ -110,6 +114,7 @@ impl CanvasStore {
     }
 
     pub fn recreate(&mut self, id: CanvasId, size: Size) {
+        debug!("canvas {id} was resized to {}x{}", size.width, size.height);
         if let Some(entry) = self.canvases.get_mut(&id) {
             entry.size = size;
             entry.target.execute(CanvasCommand::Recreate(size));

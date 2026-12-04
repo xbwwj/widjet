@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use log::error;
+use log::{debug, error, info, trace, warn};
 use rquickjs::{Context, Function, Runtime};
 use thiserror::Error;
 
@@ -101,6 +101,7 @@ impl<P: Platform> ScriptThread<P> {
     /// `args` is the command line tail, exposed to the script as
     /// `process.args`.
     pub fn run(mut self, user_code: &str, args: Vec<String>) -> Result<i32, ScriptThreadError> {
+        debug!("installing the JavaScript runtime");
         js::install(
             &self.context,
             self.timers.clone(),
@@ -114,6 +115,7 @@ impl<P: Platform> ScriptThread<P> {
         // initial eval
         self.eval_script(user_code)
             .map_err(ScriptThreadError::UserScript)?;
+        info!("the user script was evaluated");
         self.microtask_checkpoint();
         self.reconcile_platform_widgets();
 
@@ -161,12 +163,25 @@ impl<P: Platform> ScriptThread<P> {
             self.check_frame_watchdog();
         }
 
+        // The global timeline has no surface, so it is not a widget.
+        let widgets = self
+            .widgets
+            .borrow()
+            .snapshots()
+            .iter()
+            .filter(|(widget_id, state)| {
+                *widget_id != GLOBAL_TIMELINE_ID && !state.removed && state.materialized
+            })
+            .count();
+        let timers = self.timers.borrow().len();
+        info!("stopped with {widgets} live widgets and {timers} pending timers");
         Ok(self.exit_code.unwrap_or(0))
     }
 
     /// Take the exit request of `process.exit()`, if there is one.
     fn take_exit_request(&mut self) -> Option<i32> {
         let code = self.exit.get()?;
+        info!("process.exit({code}) was requested");
         self.exit_code = Some(code);
         self.running = false;
         Some(code)
@@ -178,6 +193,7 @@ impl<P: Platform> ScriptThread<P> {
     /// unreferenced resource. A script without a widget is a perfectly
     /// normal state: it simply exits when nothing keeps it alive.
     fn keeps_running(&self) -> bool {
+        trace!("checking whether the event loop still has work");
         if self.timers.borrow().has_referenced_timer() {
             return true;
         }
@@ -188,6 +204,7 @@ impl<P: Platform> ScriptThread<P> {
 
     /// Evaluate a script and report the exception with its message and stack.
     pub(crate) fn eval_script(&self, code: &str) -> Result<(), String> {
+        debug!("evaluating {} bytes of JavaScript", code.len());
         self.context.with(|ctx| match ctx.eval::<rquickjs::Value, _>(code.as_bytes()) {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -222,12 +239,15 @@ impl<P: Platform> ScriptThread<P> {
             return false;
         };
 
+        let timer_id = timer.id;
+        let late_by = now - timer.due_ms;
+        debug!("running timer {timer_id} (due {late_by:.3}ms ago)");
         let result = self.context.with(|ctx| {
             let callback = timer.callback.restore(&ctx)?;
             callback.call::<_, ()>(())
         });
         if let Err(error) = result {
-            error!("widjet: timer callback failed: {error}");
+            error!("timer {timer_id} callback failed: {error}");
         }
         true
     }
@@ -253,7 +273,7 @@ impl<P: Platform> ScriptThread<P> {
                             .get::<String>()
                             .unwrap_or_else(|_| "unhandled exception".to_string())
                     });
-                    error!("widjet: unhandled exception in microtask: {message}");
+                    error!("unhandled exception in a microtask: {message}");
                 }
                 _ => {}
             }
@@ -262,13 +282,14 @@ impl<P: Platform> ScriptThread<P> {
 
     /// Run the animation frame callbacks of one surface.
     pub(crate) fn run_animation_frame(&self, widget_id: WidgetId, timestamp_ms: f64) {
+        debug!("running the animation frame of widget {widget_id}");
         let result = self.context.with(|ctx| {
             let function: Function = ctx.globals().get("__widjet_run_frame")?;
             function.call::<_, u32>((widget_id, timestamp_ms))?;
             Ok::<_, rquickjs::Error>(())
         });
         if let Err(error) = result {
-            error!("widjet: animation frame failed: {error}");
+            error!("the animation frame of widget {widget_id} failed: {error}");
         }
     }
 
@@ -279,7 +300,7 @@ impl<P: Platform> ScriptThread<P> {
             Ok::<_, rquickjs::Error>(())
         });
         if let Err(error) = result {
-            error!("widjet: failed to forget widget {widget_id}: {error}");
+            error!("failed to forget widget {widget_id}: {error}");
         }
     }
 
@@ -318,6 +339,7 @@ impl<P: Platform> ScriptThread<P> {
         detail: f64,
     ) {
         let time_stamp = self.now_ms();
+        debug!("dispatching the {kind} event to widget {widget_id}");
         let result = self.context.with(|ctx| {
             let function: Function = ctx.globals().get("__widjet_dispatch")?;
             let params = vec![
@@ -334,7 +356,7 @@ impl<P: Platform> ScriptThread<P> {
             Ok::<_, rquickjs::Error>(())
         });
         if let Err(error) = result {
-            error!("widjet: event dispatch failed: {error}");
+            error!("dispatching the {kind} event to widget {widget_id} failed: {error}");
         }
     }
 
@@ -344,9 +366,13 @@ impl<P: Platform> ScriptThread<P> {
         for command in commands {
             match command {
                 HostCommand::ShowPopup { widget_id, request } => {
+                    debug!(
+                        "showing a popup with {} rows for widget {widget_id}",
+                        request.rows.len()
+                    );
                     *self.popup_rows.borrow_mut() = request.rows.clone();
                     if let Err(error) = self.platform.show_popup(widget_id, &request) {
-                        error!("widjet: failed to show popup: {error}");
+                        error!("failed to show the popup of widget {widget_id}: {error}");
                     }
                 }
             }
@@ -367,6 +393,10 @@ impl<P: Platform> ScriptThread<P> {
 
             match state.applied_revision {
                 None => {
+                    debug!(
+                        "creating the native surface of widget {widget_id} ({}x{})",
+                        state.spec.width, state.spec.height
+                    );
                     self.platform.create_widget(widget_id, &state.spec);
                     let now = self.now_ms();
                     self.widgets
@@ -377,6 +407,10 @@ impl<P: Platform> ScriptThread<P> {
                         });
                 }
                 Some(applied_revision) if applied_revision != state.revision => {
+                    debug!(
+                        "updating the native surface of widget {widget_id} (revision {applied_revision} -> {})",
+                        state.revision
+                    );
                     self.platform.update_widget(widget_id, &state.spec);
                     self.widgets
                         .borrow_mut()
@@ -390,6 +424,7 @@ impl<P: Platform> ScriptThread<P> {
     }
 
     fn remove_widget(&mut self, widget_id: WidgetId) {
+        debug!("removing widget {widget_id}");
         let had_native_surface = self
             .widgets
             .borrow()
@@ -578,11 +613,18 @@ impl<P: Platform> ScriptThread<P> {
                     widget_id,
                     width,
                     height,
-                } => self.handle_configure(widget_id, width, height),
-                PlatformEvent::Closed { widget_id } => self
-                    .messages
-                    .push(TaskSource::UserInteraction, Message::Close { widget_id }),
+                } => {
+                    debug!("the compositor resized widget {widget_id} to {width}x{height}");
+                    self.handle_configure(widget_id, width, height);
+                }
+                PlatformEvent::Closed { widget_id } => {
+                    debug!("the compositor closed widget {widget_id}");
+                    self
+                        .messages
+                        .push(TaskSource::UserInteraction, Message::Close { widget_id });
+                }
                 PlatformEvent::FrameReady { widget_id } => {
+                    trace!("widget {widget_id} is ready for a frame");
                     self.widgets
                         .borrow_mut()
                         .update_runtime(widget_id, |state| state.frame_ready = true);
@@ -623,6 +665,7 @@ impl<P: Platform> ScriptThread<P> {
     }
 
     fn handle_configure(&mut self, widget_id: WidgetId, width: u32, height: u32) {
+        debug!("configuring widget {widget_id} as {width}x{height}");
         let size = Size::new(width, height);
         let state = { self.widgets.borrow().get(widget_id) };
         let Some(state) = state else {
@@ -681,6 +724,7 @@ impl<P: Platform> ScriptThread<P> {
             }) => Some(widget),
             _ => None,
         };
+        trace!("presenting canvas {canvas_id}");
         let presented = match widget_id {
             Some(widget_id) => {
                 let wants_frame = self
@@ -692,8 +736,20 @@ impl<P: Platform> ScriptThread<P> {
             }
             None => true,
         };
-        if presented {
-            self.canvases.borrow_mut().mark_clean(canvas_id);
+        match (presented, widget_id) {
+            (true, Some(widget_id)) => {
+                debug!("presented canvas {canvas_id} for widget {widget_id}");
+                self.canvases.borrow_mut().mark_clean(canvas_id);
+            }
+            (true, None) => {
+                self.canvases.borrow_mut().mark_clean(canvas_id);
+            }
+            (false, Some(widget_id)) => {
+                warn!("the surface of widget {widget_id} is not ready, canvas {canvas_id} stays dirty");
+            }
+            (false, None) => {
+                warn!("canvas {canvas_id} could not be presented");
+            }
         }
     }
 
@@ -741,6 +797,10 @@ impl<P: Platform> ScriptThread<P> {
             }
             let requested_at = state.frame_callback_since_ms.unwrap_or(now);
             if now - requested_at >= 250.0 {
+                warn!(
+                    "the frame callback of widget {widget_id} timed out after {:.0}ms, falling back to the timer",
+                    now - requested_at
+                );
                 self.platform.reset_frame_callback(widget_id);
                 self.widgets
                     .borrow_mut()

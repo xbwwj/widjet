@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use log::error;
+use log::{debug, error, trace};
 use rquickjs::{Class, Ctx, Exception, JsLifetime, Object, Value, class::Trace, function::Opt};
 use vello_cpu::{kurbo::{Affine, Rect}, peniko::Color};
 
@@ -164,6 +164,7 @@ impl<'js> WidgetCanvas<'js> {
     /// frame.
     pub fn request_frame(&self, callback: Value<'js>) -> u32 {
         let id = self.next_frame_id.get();
+        trace!("widget {} queued the animation frame {id}", self.widget_id);
         self.next_frame_id.set(id.wrapping_add(1));
         self.frame_callbacks
             .borrow_mut()
@@ -187,6 +188,7 @@ impl<'js> WidgetCanvas<'js> {
     }
 
     pub fn run_frame_callbacks(&self, timestamp: f64) -> u32 {
+        debug!("widget {} is running its frame callbacks", self.widget_id);
         self.widgets
             .borrow_mut()
             .set_wants_animation_frame(self.widget_id, false);
@@ -203,7 +205,7 @@ impl<'js> WidgetCanvas<'js> {
                 continue;
             };
             if let Err(error) = function.call::<_, ()>((timestamp,)) {
-                error!("widjet: animation frame callback failed: {error}");
+                error!("the animation frame callback failed: {error}");
             }
         }
         count
@@ -212,10 +214,11 @@ impl<'js> WidgetCanvas<'js> {
     /// Deliver an event to the `on<kind>` handler and the listener list.
     fn dispatch(&self, event: &Class<'js, WidgetEvent>) -> bool {
         let kind = event.borrow().kind.clone();
+        trace!("widget {} dispatches a {kind} event", self.widget_id);
 
         if let Some(handler) = self.handler(&kind) {
             if let Err(error) = Self::call_listener(&handler, event) {
-                error!("widjet: {kind} handler failed: {error}");
+                error!("the {kind} handler failed: {error}");
             }
         }
 
@@ -233,7 +236,7 @@ impl<'js> WidgetCanvas<'js> {
 
         for (callback, once) in pending {
             if let Err(error) = Self::call_listener(&callback, event) {
-                error!("widjet: {kind} listener failed: {error}");
+                error!("the {kind} listener failed: {error}");
             }
             if once {
                 self.listeners
@@ -269,6 +272,7 @@ impl<'js> WidgetCanvas<'js> {
             store.register(id, WidgetSpec::default());
             id
         };
+        debug!("a WidgetCanvas was created as widget {widget_id}");
 
         Ok(Self {
             widget_id,
@@ -402,6 +406,7 @@ impl<'js> WidgetCanvas<'js> {
         }
 
         let canvas_id = self.ensure_canvas();
+        debug!("widget {} got a 2d context on canvas {canvas_id}", self.widget_id);
         let context = CanvasRenderingContext2D::create(&ctx, self.canvases.clone(), canvas_id)?;
         self.context = Some(context.clone());
         Ok(Some(context))
@@ -431,6 +436,7 @@ impl<'js> WidgetCanvas<'js> {
     }
 
     fn destroy(&mut self) {
+        debug!("widget {} was destroyed by the script", self.widget_id);
         if let Some(canvas_id) = self.canvas_id.take() {
             self.canvases.borrow_mut().destroy(canvas_id);
         }
@@ -606,6 +612,10 @@ impl<'js> WidgetCanvas<'js> {
         {
             return Ok(());
         }
+        debug!(
+            "widget {} registered a {kind} listener (once: {once})",
+            self.widget_id
+        );
         listeners.push(Listener {
             kind,
             callback,
@@ -651,7 +661,7 @@ impl<'js> WidgetCanvas<'js> {
         match event {
             Ok(event) => self.dispatch(&event),
             Err(error) => {
-                error!("widjet: failed to create event object: {error}");
+                error!("failed to create the event object: {error}");
                 false
             }
         }

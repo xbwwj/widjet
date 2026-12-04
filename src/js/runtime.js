@@ -67,13 +67,17 @@
     return String(value);
   }
 
-  const log = (...args) => __widjet_log(args.map(formatValue).join(" "));
+  // Every console method carries its own level into the host log, so a
+  // script can leave breadcrumbs that a later run can be filtered by.
+  const log = (level) => (...args) =>
+    __widjet_log(level, args.map(formatValue).join(" "));
   globalThis.console = {
-    log,
-    info: log,
-    debug: log,
-    warn: log,
-    error: log,
+    log: log("info"),
+    info: log("info"),
+    debug: log("debug"),
+    trace: log("trace"),
+    warn: log("warn"),
+    error: log("error"),
   };
 
   globalThis.queueMicrotask = (callback) => {

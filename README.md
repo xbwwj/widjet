@@ -57,7 +57,27 @@ The full type definitions are in [`widjet.d.ts`](widjet.d.ts).
   it never covers the rest of the screen. The right mouse button opens a
   native menu.
 
+## Logging
+
+The runtime logs through a logger of its own, so a run can be inspected
+afterwards:
+
+```sh
+widjet --log-level debug examples/hello.js
+widjet --log-level debug --log-file /tmp/widjet.log examples/hello.js
+WIDJET_LOG='info,wayland=trace' widjet examples/hello.js
+```
+
+Every line carries the time since the process started, the level, the
+module, and the message. The script's own `console.log` output goes into
+the same log, marked with `[script]`.
+
+See [Logging](docs/logging.md) for the levels, the module filters, and the
+format.
+
 ## Documentation
 
+* [Logging](docs/logging.md) - the levels, the module filters, and the log
+  file.
 * [Platform backends](docs/platform-backends.md) - what a Windows or macOS
   backend would have to provide.

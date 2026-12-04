@@ -15,8 +15,7 @@ path = "src/main.rs"
 calloop = "0.14"
 calloop-wayland-source = "0.4"
 clap = { version = "4.6.7", features = ["derive"] }
-env_logger = "0.11.11"
-log = "0.4.35"
+log = { version = "0.4.35", features = ["std"] }
 memmap2 = "0.9"
 parley = { version = "0.12.0", features = ["complex-scripts"] }
 rquickjs = { version = "0.14", features = ["macro"] }

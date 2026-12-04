@@ -98,7 +98,7 @@ impl<'js> WidgetTimeline<'js> {
                 continue;
             };
             if let Err(error) = function.call::<_, ()>((timestamp,)) {
-                error!("widjet: animation frame callback failed: {error}");
+                error!("the animation frame callback failed: {error}");
             }
         }
         count

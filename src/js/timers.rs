@@ -101,6 +101,15 @@ impl TimerRegistry {
     }
 
     /// Whether a referenced timer is still pending.
+    /// The number of pending timers.
+    pub fn len(&self) -> usize {
+        self.timers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.timers.is_empty()
+    }
+
     pub fn has_referenced_timer(&self) -> bool {
         self.timers.iter().any(|timer| timer.referenced)
     }

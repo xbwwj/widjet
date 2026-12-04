@@ -9,6 +9,7 @@ use std::{
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 
+use log::{debug, trace, warn};
 use memmap2::{MmapMut, MmapOptions};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -317,6 +318,7 @@ impl WaylandState {
 
         let menu_id = self.next_menu_id;
         self.next_menu_id += 1;
+        debug!("opening the popup {menu_id} for widget {widget_id}");
 
         self.create_widget(menu_id, &spec);
         self.menus.insert(menu_id, widget_id);
@@ -393,6 +395,7 @@ impl WaylandState {
     }
 
     fn handle_configure(&mut self, widget_id: WidgetId, serial: u32, width: u32, height: u32) {
+        debug!("the compositor configured widget {widget_id} as {width}x{height}");
         self.ack_configure(widget_id, serial);
         if let Some(window) = self.windows.get_mut(&widget_id) {
             window.configured = true;
@@ -421,8 +424,10 @@ impl WaylandState {
 
     pub fn create_widget(&mut self, id: WidgetId, spec: &WidgetSpec) {
         let (Some(compositor), Some(shell)) = (&self.wl_compositor, &self.wlr_layer_shell) else {
+            warn!("widget {id} cannot be created, the layer shell is unavailable");
             return;
         };
+        debug!("creating the layer surface of widget {id} ({}x{})", spec.width, spec.height);
 
         let surface = compositor.create_surface(&self.qh, id);
         let layer_surface = shell.get_layer_surface(
@@ -468,6 +473,7 @@ impl WaylandState {
     }
 
     pub fn destroy_widget(&mut self, id: WidgetId) {
+        debug!("destroying the layer surface of widget {id}");
         if self.pointer_focus == Some(id) {
             self.pointer_focus = None;
         }
@@ -500,6 +506,7 @@ impl WaylandState {
         let Some(window) = self.windows.get_mut(&widget_id) else {
             return;
         };
+        trace!("requesting a frame callback for widget {widget_id}");
         if window.configured && window.has_buffer && window.frame_callback.is_none() {
             window.frame_callback = Some(
                 window
@@ -526,6 +533,7 @@ impl WaylandState {
             .is_some_and(|in_flight| in_flight.id() == callback.id());
         if matches {
             window.frame_callback = None;
+            trace!("the frame callback of widget {widget} finished");
         }
         matches
     }
@@ -534,8 +542,10 @@ impl WaylandState {
     /// only when the corresponding CanvasStore revision changes.
     pub fn update_widget(&mut self, id: WidgetId, spec: &WidgetSpec) {
         let Some(window) = self.windows.get_mut(&id) else {
+            warn!("widget {id} cannot be updated, it has no surface");
             return;
         };
+        debug!("updating the layer surface of widget {id} ({}x{})", spec.width, spec.height);
         window.width = spec.width;
         window.height = spec.height;
         window.anchor = spec.anchor;
@@ -563,6 +573,7 @@ impl WaylandState {
     /// Returns whether the snapshot was committed to the compositor.
     pub fn present(&mut self, id: WidgetId, snapshot: &Snapshot, wants_frame: bool) -> bool {
         let Some(shm) = &self.wl_shm else {
+            warn!("widget {id} cannot be presented, wl_shm is unavailable");
             return false;
         };
         let qh = self.qh.clone();
@@ -570,6 +581,7 @@ impl WaylandState {
             return false;
         };
         if !window.configured || snapshot.size.is_empty() {
+            trace!("widget {id} is not ready for a frame, the snapshot is kept");
             return false;
         }
 
@@ -602,6 +614,10 @@ impl WaylandState {
         if let Some(pool) = window.pool.as_mut() {
             pool.in_flight.push(buffer);
         }
+        debug!(
+            "presented {}x{} to widget {id} (frame requested: {wants_frame})",
+            width, height
+        );
         true
     }
 
