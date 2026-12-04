@@ -11,31 +11,39 @@
 // Every number below is a constant, so the timings, sizes and positions can
 // be tweaked without touching the logic.
 //
-// The command line arguments replace the label:
+// Every command line argument is one task, written as
 //
-//   widjet examples/pomodoro.js writing code
-//   widjet examples/pomodoro.js writing code reviewing pull requests
+//   task name : work minutes [: break minutes]
 //
-// The first argument is shown during the first work round, the second one
-// during the second round, and so on.
+// For example
+//
+//   widjet examples/pomodoro.js 写代码:10:2 背单词:5 做题:30
+//
+// means: write code for 10 minutes, then take a 2 minute break, study
+// vocabulary for 5 minutes, then take a 5 minute break, and finally do the
+// exercises for 30 minutes. An argument without a colon keeps the default
+// durations and is only used as a task name.
+//
+// The tasks run one after the other, the last task ends the timer. There is
+// no repeat: when every task is done the timer shows "完成" and quits.
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/** How long a work round lasts. */
+/** How long a work round lasts when the task does not say otherwise. */
 const WORK_MINUTES = 25;
-/** How long a break lasts. */
+/** How long a break lasts when the task does not say otherwise. */
 const BREAK_MINUTES = 5;
 /** How long the huge text stays up when a work round starts. */
 const BIG_TEXT_SECONDS = 3;
 
 /** The size of the huge topic text, the task name in front of the clock. */
-const BIG_TOPIC_SIZE = 180;
+const BIG_TOPIC_SIZE = 260;
 /** The size of the time below the huge topic. */
 const BIG_TIME_SIZE = 40;
 /** The gap between the huge topic and the time below it. */
-const BIG_STACK_GAP = 16;
+const BIG_STACK_GAP = 20;
 /** A vertical nudge of the big block, a positive value moves it down. */
 const BIG_BLOCK_OFFSET_Y = 0;
 
@@ -51,7 +59,7 @@ const SMALL_HEIGHT = 60;
 /** The label that is shown when no argument was given. */
 const DEFAULT_LABEL = "番茄钟";
 /** The font used for the countdown and the label. */
-const FONT_FAMILY = "sans-serif";
+const FONT_FAMILY = "Noto Sans CJK SC";
 
 /** How often the clock is checked. */
 const TICK_MS = 200;
@@ -71,17 +79,56 @@ const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext("2d"));
 // exclusive zone means: never reserve space.
 canvas.exclusiveZone = -1;
 
-/** The labels of the work rounds, one per round. */
-const labels = process.args.length > 0 ? process.args : [DEFAULT_LABEL];
+/**
+ * Parse the command line arguments into the list of tasks.
+ *
+ * Every argument has the shape "name:minutes[:break minutes]". A missing
+ * number falls back to the default duration, and an argument without a colon
+ * is a plain task name with the default durations.
+ */
+function parseTasks(args) {
+  const tasks = [];
+  for (const arg of args) {
+    const parts = arg.split(":");
+    const name = parts[0].trim() || DEFAULT_LABEL;
+    const work = parseMinutes(parts[1], WORK_MINUTES);
+    const rest = parseMinutes(parts[2], BREAK_MINUTES);
+    // A break that was written down is always taken, even after the last task.
+    const hasRest = parts.length > 2 && parseMinutes(parts[2], 0) > 0;
+    tasks.push({ name, work, rest, hasRest });
+  }
+  return tasks;
+}
+
+/** A duration in minutes, falling back to the default when it is missing. */
+function parseMinutes(text, fallback) {
+  if (text === undefined) {
+    return fallback;
+  }
+  const value = Number.parseFloat(text.trim());
+  if (!Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return value;
+}
+
+/** The tasks of the rounds, one per round. */
+const tasks = parseTasks(
+  process.args.length > 0 ? process.args : [DEFAULT_LABEL],
+);
 
 /** The current phase. */
 let phase = PHASE_WORK;
 /** The seconds left in the current phase. */
-let remaining = WORK_MINUTES * 60;
+let remaining = tasks[0].work * 60;
 /** Whether the clock is paused. */
 let paused = false;
-/** The number of finished work rounds. */
+/** The index of the current task. */
 let round = 0;
+/** Whether every task is done and the timer is about to quit. */
+let finished = false;
+/** The timer that quits the widget after the last task. */
+let quitTimer = 0;
 /** The moment the huge text has to disappear. */
 let bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
 /** The layout that is currently on screen. */
@@ -115,7 +162,10 @@ function wantsBigLayout() {
 function applyLayout(big) {
   if (big) {
     canvas.anchor =
-      WidgetAnchor.TOP | WidgetAnchor.BOTTOM | WidgetAnchor.LEFT | WidgetAnchor.RIGHT;
+      WidgetAnchor.TOP |
+      WidgetAnchor.BOTTOM |
+      WidgetAnchor.LEFT |
+      WidgetAnchor.RIGHT;
     canvas.marginTop = 0;
     canvas.marginBottom = 0;
     canvas.marginLeft = 0;
@@ -140,7 +190,7 @@ function applyLayout(big) {
 
 /** The label of the current work round. */
 function currentLabel() {
-  return labels[round % labels.length];
+  return tasks[round % tasks.length].name;
 }
 
 /** The remaining time as MM:SS. */
@@ -157,7 +207,11 @@ function formatTime(seconds) {
 function draw() {
   const big = wantsBigLayout();
   const time = formatTime(remaining);
-  const label = phase === PHASE_BREAK ? "休息" : currentLabel();
+  const label = finished
+    ? "完成"
+    : phase === PHASE_BREAK
+      ? "休息"
+      : currentLabel();
   const key = `${big}|${time}|${label}|${paused}`;
 
   // Change the surface before painting: resizing clears the canvas.
@@ -230,18 +284,42 @@ function draw() {
 // The clock
 // ---------------------------------------------------------------------------
 
+/** All tasks are done: show the final text and leave. */
+function finish() {
+  if (finished) {
+    return;
+  }
+  finished = true;
+  remaining = 0;
+  bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
+  quitTimer = setTimeout(quit, BIG_TEXT_SECONDS * 1000);
+}
+
 /** Move to the next phase. */
 function nextPhase() {
   if (phase === PHASE_WORK) {
-    phase = PHASE_BREAK;
-    remaining = BREAK_MINUTES * 60;
-    bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
+    const task = tasks[round];
+    // A break is taken when the task asks for one, or when another task
+    // follows. The last task only gets a break if it asks for one.
+    if (task.hasRest || round < tasks.length - 1) {
+      phase = PHASE_BREAK;
+      remaining = task.rest * 60;
+    } else {
+      finish();
+      return;
+    }
   } else {
+    if (round >= tasks.length - 1) {
+      // The last task and its break are done, there is no repeat.
+      finish();
+      return;
+    }
+    // The next task starts.
     phase = PHASE_WORK;
     round += 1;
-    remaining = WORK_MINUTES * 60;
-    bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
+    remaining = tasks[round].work * 60;
   }
+  bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
   layoutBig = true;
   applyLayout(true);
   painted = "";
@@ -249,6 +327,10 @@ function nextPhase() {
 
 /** The tick of the clock. */
 function tick() {
+  if (finished) {
+    draw();
+    return;
+  }
   if (!paused) {
     remaining -= TICK_MS / 1000;
     if (remaining <= 0) {
@@ -265,18 +347,14 @@ function tick() {
 
 /** Open the context menu at the pointer. */
 function openMenu(x, y) {
-  const items = [
-    paused ? "继续" : "暂停",
-    "重置本轮",
-    "重置所有",
-    "退出",
-  ];
+  const items = [paused ? "继续" : "暂停", "重置本轮", "重置所有", "退出"];
   canvas.showContextMenu(items, { x, y });
 }
 
 /** Restart the current phase. */
 function resetRound() {
-  remaining = phase === PHASE_WORK ? WORK_MINUTES * 60 : BREAK_MINUTES * 60;
+  const task = tasks[round % tasks.length];
+  remaining = (phase === PHASE_WORK ? task.work : task.rest) * 60;
   bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
   layoutBig = true;
   applyLayout(true);
@@ -289,7 +367,9 @@ function resetAll() {
   round = 0;
   phase = PHASE_WORK;
   paused = false;
-  remaining = WORK_MINUTES * 60;
+  finished = false;
+  clearTimeout(quitTimer);
+  remaining = tasks[0].work * 60;
   bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
   layoutBig = true;
   applyLayout(true);
