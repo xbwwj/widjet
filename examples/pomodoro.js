@@ -39,14 +39,14 @@ const BIG_STACK_GAP = 16;
 /** A vertical nudge of the big block, a positive value moves it down. */
 const BIG_BLOCK_OFFSET_Y = 0;
 
-/** The size of the topic in the docked line. */
+/** The size of the topic on the first docked line, the bigger one. */
 const SMALL_TOPIC_SIZE = 28;
-/** The size of the time in the docked line. */
-const SMALL_TIME_SIZE = 20;
-/** The width of the docked line. */
-const SMALL_WIDTH = 460;
-/** The height of the docked line. */
-const SMALL_HEIGHT = 44;
+/** The size of the time on the second docked line, the smaller one. */
+const SMALL_TIME_SIZE = 18;
+/** The gap between the two docked lines. */
+const SMALL_STACK_GAP = 4;
+/** The height of the docked block. */
+const SMALL_HEIGHT = 60;
 
 /** The label that is shown when no argument was given. */
 const DEFAULT_LABEL = "番茄钟";
@@ -118,9 +118,13 @@ function applyLayout(big) {
     canvas.width = 0;
     canvas.height = 0;
   } else {
-    canvas.anchor = WidgetAnchor.TOP;
+    // The docked block spans the whole width of the screen, so the two
+    // centered lines sit in the middle of the top edge.
+    canvas.anchor = WidgetAnchor.TOP | WidgetAnchor.LEFT | WidgetAnchor.RIGHT;
     canvas.marginTop = 0;
-    canvas.width = SMALL_WIDTH;
+    canvas.marginLeft = 0;
+    canvas.marginRight = 0;
+    canvas.width = 0;
     canvas.height = SMALL_HEIGHT;
   }
 }
@@ -191,22 +195,29 @@ function draw() {
     return;
   }
 
-  // The docked line: a small white text at the top edge of the screen.
-  ctx.textAlign = "left";
+  // The docked block: two centered lines at the top edge of the screen.
+  // The topic is on the first line, the clock below it.
+  ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillStyle = "#ffffff";
   ctx.font = `700 ${SMALL_TOPIC_SIZE}px ${FONT_FAMILY}`;
-  ctx.fillText(label, 0, height / 2);
+  const topicY = SMALL_TOPIC_SIZE / 2 + 4;
+  ctx.fillText(label, width / 2, topicY);
 
-  const labelWidth = ctx.measureText(label).width;
+  const timeY =
+    topicY + SMALL_TOPIC_SIZE / 2 + SMALL_STACK_GAP + SMALL_TIME_SIZE / 2;
+
   ctx.font = `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
-  ctx.fillText(time, labelWidth + 18, height / 2);
-
   if (paused) {
+    // Keep the clock and the pause mark centered as a whole.
     const timeWidth = ctx.measureText(time).width;
+    const pauseWidth = ctx.measureText("⏸").width;
+    const groupWidth = timeWidth + 12 + pauseWidth;
+    ctx.fillText(time, width / 2 - groupWidth / 2 + timeWidth / 2, timeY);
     ctx.fillStyle = "#ff5f6d";
-    ctx.font = `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
-    ctx.fillText("⏸", labelWidth + 18 + timeWidth + 12, height / 2);
+    ctx.fillText("⏸", width / 2 + groupWidth / 2 - pauseWidth / 2, timeY);
+  } else {
+    ctx.fillText(time, width / 2, timeY);
   }
 }
 
