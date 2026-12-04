@@ -66,6 +66,11 @@ const PHASE_BREAK = "break";
 const canvas = new WidgetCanvas();
 const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext("2d"));
 
+// The timer is an overlay: it must not reserve any screen space, otherwise
+// panels like waybar push it away with their exclusive zone. A negative
+// exclusive zone means: never reserve space.
+canvas.exclusiveZone = -1;
+
 /** The labels of the work rounds, one per round. */
 const labels = process.args.length > 0 ? process.args : [DEFAULT_LABEL];
 
