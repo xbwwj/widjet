@@ -59,9 +59,9 @@ pub struct WidgetCanvas<'js> {
     widget_id: WidgetId,
     canvases: Rc<RefCell<CanvasStore>>,
     widgets: Rc<RefCell<WidgetStore>>,
-    canvas_id: Option<CanvasId>,
-    placeholder: Option<CanvasId>,
-    context: Option<Class<'js, CanvasRenderingContext2D>>,
+    canvas_id: Cell<Option<CanvasId>>,
+    placeholder: Cell<Option<CanvasId>>,
+    context: RefCell<Option<Class<'js, CanvasRenderingContext2D>>>,
     listeners: RefCell<Vec<Listener<'js>>>,
     handlers: RefCell<HashMap<String, Value<'js>>>,
     frame_callbacks: RefCell<Vec<FrameCallback<'js>>>,
@@ -97,13 +97,13 @@ impl<'js> WidgetCanvas<'js> {
 
     fn set_size(&self, size: Size) {
         self.widgets.borrow_mut().set_size(self.widget_id, size);
-        if let Some(canvas_id) = self.canvas_id {
+        if let Some(canvas_id) = self.canvas_id.get() {
             self.canvases.borrow_mut().recreate(canvas_id, size);
         }
     }
 
     fn ensure_canvas(&mut self) -> CanvasId {
-        if let Some(canvas_id) = self.canvas_id {
+        if let Some(canvas_id) = self.canvas_id.get() {
             return canvas_id;
         }
         self.ensure_widget();
@@ -114,14 +114,14 @@ impl<'js> WidgetCanvas<'js> {
                 widget: self.widget_id,
             },
         );
-        self.canvas_id = Some(canvas_id);
+        self.canvas_id.set(Some(canvas_id));
         canvas_id
     }
 
     /// The canvas behind this widget for use as a `drawImage` source.
     /// After `transferControlToOffscreen`, this is the offscreen placeholder.
     pub fn canvas_id(&self) -> Option<CanvasId> {
-        self.canvas_id.or(self.placeholder)
+        self.canvas_id.get().or(self.placeholder.get())
     }
 
     pub fn widget_id(&self) -> WidgetId {
@@ -278,9 +278,9 @@ impl<'js> WidgetCanvas<'js> {
             widget_id,
             canvases,
             widgets,
-            canvas_id: None,
-            placeholder: None,
-            context: None,
+            canvas_id: Cell::new(None),
+            placeholder: Cell::new(None),
+            context: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
             handlers: RefCell::new(HashMap::new()),
             frame_callbacks: RefCell::new(Vec::new()),
@@ -310,7 +310,7 @@ impl<'js> WidgetCanvas<'js> {
 
     #[qjs(set, rename = "width")]
     fn set_width(&self, width: u32) {
-        if self.placeholder.is_some() {
+        if self.placeholder.get().is_some() {
             return;
         }
         let mut size = self.size();
@@ -325,7 +325,7 @@ impl<'js> WidgetCanvas<'js> {
 
     #[qjs(set, rename = "height")]
     fn set_height(&self, height: u32) {
-        if self.placeholder.is_some() {
+        if self.placeholder.get().is_some() {
             return;
         }
         let mut size = self.size();
@@ -398,17 +398,17 @@ impl<'js> WidgetCanvas<'js> {
         ctx: Ctx<'js>,
         ty: String,
     ) -> rquickjs::Result<Option<Class<'js, CanvasRenderingContext2D>>> {
-        if ty != "2d" || self.placeholder.is_some() {
+        if ty != "2d" || self.placeholder.get().is_some() {
             return Ok(None);
         }
-        if let Some(context) = &self.context {
+        if let Some(context) = self.context.borrow().as_ref() {
             return Ok(Some(context.clone()));
         }
 
         let canvas_id = self.ensure_canvas();
         debug!("widget {} got a 2d context on canvas {canvas_id}", self.widget_id);
         let context = CanvasRenderingContext2D::create(&ctx, self.canvases.clone(), canvas_id)?;
-        self.context = Some(context.clone());
+        self.context.replace(Some(context.clone()));
         Ok(Some(context))
     }
 
@@ -416,7 +416,7 @@ impl<'js> WidgetCanvas<'js> {
         &mut self,
         ctx: Ctx<'js>,
     ) -> rquickjs::Result<Class<'js, OffscreenCanvas<'js>>> {
-        if self.context.is_some() || self.placeholder.is_some() {
+        if self.context.borrow().is_some() || self.placeholder.get().is_some() {
             return Err(Exception::throw_message(
                 &ctx,
                 "WidgetCanvas already has a rendering context",
@@ -431,11 +431,18 @@ impl<'js> WidgetCanvas<'js> {
             size.height,
             Some(self.widget_id),
         )?;
-        self.placeholder = Some(offscreen.borrow().canvas_id());
+        self.placeholder.set(Some(offscreen.borrow().canvas_id()));
         Ok(offscreen)
     }
 
-    fn destroy(&mut self) {
+    /// Tear the widget down.
+    ///
+    /// This takes `&self` on purpose: a script may destroy its widget from
+    /// inside an event listener, and the host already holds a shared borrow
+    /// of the instance while it dispatches. A `&mut self` method would throw
+    /// "class already borrowed" there and abort the listener before the rest
+    /// of its body, for example `process.exit()`, ever ran.
+    fn destroy(&self) {
         debug!("widget {} was destroyed by the script", self.widget_id);
         if let Some(canvas_id) = self.canvas_id.take() {
             self.canvases.borrow_mut().destroy(canvas_id);
@@ -443,7 +450,7 @@ impl<'js> WidgetCanvas<'js> {
         if let Some(canvas_id) = self.placeholder.take() {
             self.canvases.borrow_mut().destroy(canvas_id);
         }
-        self.context = None;
+        self.context.replace(None);
         self.widgets.borrow_mut().mark_removed(self.widget_id);
     }
 
@@ -769,7 +776,9 @@ impl<'js> WidgetCanvas<'js> {
 
 impl<'js> Trace<'js> for WidgetCanvas<'js> {
     fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
-        self.context.trace(tracer);
+        if let Some(context) = self.context.borrow().as_ref() {
+            context.trace(tracer);
+        }
         for listener in self.listeners.borrow().iter() {
             tracer.mark(&listener.callback);
         }

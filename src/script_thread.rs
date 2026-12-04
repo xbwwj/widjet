@@ -446,6 +446,11 @@ impl<P: Platform> ScriptThread<P> {
     /// canvases are presented afterwards, so a frame is drawn in one go.
     fn update_rendering(&mut self) {
         self.run_ready_frames();
+        // A frame callback, a menu action or any other task may have changed
+        // the surface geometry. The platform has to learn about it before the
+        // pixels are presented, otherwise the new buffer is shown at the old
+        // position and the new geometry arrives one frame later.
+        self.reconcile_platform_widgets();
         self.present_dirty_canvases();
         self.request_missing_frame_callbacks();
     }
@@ -672,6 +677,19 @@ impl<P: Platform> ScriptThread<P> {
             return;
         };
         if state.removed {
+            return;
+        }
+        // The compositor answers every geometry request with a configure, so a
+        // configure can still describe a geometry the script has already
+        // replaced. Adopting it would resize the canvas back and present the
+        // old size at the new position. A size the script never asked for is
+        // only trusted while the script left a dimension to the compositor.
+        let requested = state.spec.width != 0 && state.spec.height != 0;
+        if requested && (state.spec.width != width || state.spec.height != height) {
+            debug!(
+                "ignoring the {width}x{height} configure of widget {widget_id}, the script asked for {}x{}",
+                state.spec.width, state.spec.height
+            );
             return;
         }
         let changed = state.size != size;

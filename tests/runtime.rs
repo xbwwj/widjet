@@ -256,3 +256,46 @@ fn animation_frames_run_on_compositor_frames() {
 
     assert_eq!(code, 2);
 }
+
+/// A listener may destroy its own widget.
+///
+/// The host holds a shared borrow of the instance while it dispatches, so a
+/// `destroy()` that asked for `&mut self` used to throw inside the listener
+/// and the rest of its body, `process.exit()` here, never ran.
+#[test]
+fn a_listener_may_destroy_its_widget_and_exit() {
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        canvas.width = 100;
+        canvas.height = 100;
+        canvas.getContext("2d");
+        setInterval(() => {}, 200);
+        canvas.addEventListener("pointerdown", () => {
+            canvas.destroy();
+            process.exit(7);
+        });
+    "##;
+
+    let start = Instant::now();
+    let code = run_with_events(
+        script,
+        vec![(
+            Duration::from_millis(50),
+            PlatformEvent::Pointer {
+                widget_id: 1,
+                kind: PointerKind::Down,
+                x: 1.0,
+                y: 1.0,
+                button: 0,
+                buttons: 1,
+            },
+        )],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(code, 7);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the loop kept running for {elapsed:?}"
+    );
+}

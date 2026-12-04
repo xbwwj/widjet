@@ -93,6 +93,44 @@ pub struct WaylandState {
     next_menu_id: WidgetId,
     /// The widget whose menu currently owns the pointer.
     pointer_in_popup: Option<WidgetId>,
+    /// The number of `wl_surface.commit()` calls made so far.
+    ///
+    /// The log carries this number so the order of the commits of one
+    /// surface can be read off a log file.
+    commit_seq: u64,
+}
+
+/// One line per `wl_surface.commit()`, with everything that decides what the
+/// compositor shows for it.
+///
+/// The requested geometry next to the configured size shows whether a commit
+/// carried a geometry change, a buffer, or both, which is what a layout
+/// flicker looks like in a log.
+fn trace_commit(
+    window: &WlWindow,
+    id: WidgetId,
+    seq: u64,
+    step: &str,
+    buffer: Option<(u32, u32)>,
+    ack: Option<u32>,
+) {
+    trace!(
+        "commit #{seq} widget {id} [{step}] requested {}x{} anchor {:#x} | configured {}x{} | buffer {} | ack {} | mapped {}",
+        window.sent.width,
+        window.sent.height,
+        window.sent.anchor,
+        window.width,
+        window.height,
+        match buffer {
+            Some((width, height)) => format!("{width}x{height}"),
+            None => "none".to_string(),
+        },
+        match ack {
+            Some(serial) => serial.to_string(),
+            None => "none".to_string(),
+        },
+        window.has_buffer,
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +143,11 @@ struct WlWindow {
     layer_surface: ZwlrLayerSurfaceV1,
     width: u32,
     height: u32,
+    /// The configuration that was last requested from the compositor.
+    ///
+    /// The script thread sends the whole spec on every revision change, so
+    /// this is what the next spec is compared against.
+    sent: WidgetSpec,
     anchor: u32,
     margin_top: i32,
     margin_right: i32,
@@ -247,6 +290,34 @@ impl WlWindow {
         self.pool = WidgetShmPool::new(shm, qh, byte_len, 4);
         self.pool.is_some()
     }
+
+    /// Send the geometry requests of a spec to the layer surface.
+    ///
+    /// The requests only make the compositor send a configure event; the new
+    /// geometry takes effect when that configure is acknowledged.
+    fn apply_geometry(&mut self, spec: &WidgetSpec) {
+        self.layer_surface.set_size(spec.width, spec.height);
+        self.layer_surface
+            .set_anchor(resolve_anchor(spec.anchor, spec.width, spec.height));
+        self.layer_surface.set_exclusive_zone(spec.exclusive_zone);
+        self.layer_surface.set_margin(
+            spec.margin_top,
+            spec.margin_right,
+            spec.margin_bottom,
+            spec.margin_left,
+        );
+        self.width = spec.width;
+        self.height = spec.height;
+    }
+}
+
+/// Whether a new configuration has to be sent to the compositor.
+///
+/// Every difference matters: the anchor and the margins move the surface just
+/// as much as a new size does, and both are negotiated through a configure
+/// event.
+fn needs_geometry_request(sent: &WidgetSpec, next: &WidgetSpec) -> bool {
+    sent != next
 }
 
 impl WaylandState {
@@ -269,6 +340,7 @@ impl WaylandState {
             menu_content: HashMap::new(),
             next_menu_id: MENU_ID_BASE,
             pointer_in_popup: None,
+            commit_seq: 0,
         }
     }
 
@@ -394,8 +466,23 @@ impl WaylandState {
         });
     }
 
+    /// The next number of the commit timeline.
+    fn next_commit_seq(&mut self) -> u64 {
+        self.commit_seq = self.commit_seq.wrapping_add(1);
+        self.commit_seq
+    }
+
     fn handle_configure(&mut self, widget_id: WidgetId, serial: u32, width: u32, height: u32) {
         debug!("the compositor configured widget {widget_id} as {width}x{height}");
+        if let Some(window) = self.windows.get(&widget_id) {
+            trace!(
+                "configure widget {widget_id} serial {serial}: compositor says {width}x{height}, requested {}x{} anchor {:#x}, mapped {}",
+                window.sent.width,
+                window.sent.height,
+                window.sent.anchor,
+                window.has_buffer,
+            );
+        }
         self.ack_configure(widget_id, serial);
         if let Some(window) = self.windows.get_mut(&widget_id) {
             window.configured = true;
@@ -450,7 +537,12 @@ impl WaylandState {
             spec.margin_bottom,
             spec.margin_left,
         );
+        let seq = self.next_commit_seq();
         surface.commit();
+        trace!(
+            "commit #{seq} widget {id} [create] requested {}x{} anchor {:#x} | configured none | buffer none | ack none | mapped false",
+            spec.width, spec.height, spec.anchor
+        );
 
         self.windows.insert(
             id,
@@ -459,6 +551,7 @@ impl WaylandState {
                 layer_surface,
                 width: spec.width,
                 height: spec.height,
+                sent: *spec,
                 anchor: spec.anchor,
                 margin_top: spec.margin_top,
                 margin_right: spec.margin_right,
@@ -503,6 +596,7 @@ impl WaylandState {
     /// this surface's requestAnimationFrame queue.
     pub fn request_frame_callback(&mut self, widget_id: WidgetId) {
         let qh = self.qh.clone();
+        let seq = self.next_commit_seq();
         let Some(window) = self.windows.get_mut(&widget_id) else {
             return;
         };
@@ -513,7 +607,10 @@ impl WaylandState {
                     .surface
                     .frame(&qh, FrameRequest { widget: widget_id }),
             );
+            // A bare commit never acknowledges a configure, so it cannot
+            // apply a geometry that still waits for its buffer.
             window.surface.commit();
+            trace_commit(window, widget_id, seq, "frame", None, None);
         }
     }
 
@@ -540,38 +637,40 @@ impl WaylandState {
 
     /// Apply a complete desired widget configuration. ScriptThread calls this
     /// only when the corresponding CanvasStore revision changes.
+    ///
+    /// The requests are committed on their own, and `present` attaches the
+    /// buffer that matches them afterwards.
     pub fn update_widget(&mut self, id: WidgetId, spec: &WidgetSpec) {
+        let seq = self.next_commit_seq();
         let Some(window) = self.windows.get_mut(&id) else {
             warn!("widget {id} cannot be updated, it has no surface");
             return;
         };
         debug!("updating the layer surface of widget {id} ({}x{})", spec.width, spec.height);
-        window.width = spec.width;
-        window.height = spec.height;
         window.anchor = spec.anchor;
-        window.layer_surface.set_size(spec.width, spec.height);
-        window
-            .layer_surface
-            .set_anchor(resolve_anchor(spec.anchor, spec.width, spec.height));
-        window.layer_surface.set_exclusive_zone(spec.exclusive_zone);
-        window.layer_surface.set_margin(
-            spec.margin_top,
-            spec.margin_right,
-            spec.margin_bottom,
-            spec.margin_left,
-        );
+        if !needs_geometry_request(&window.sent, spec) {
+            return;
+        }
+
+        window.apply_geometry(spec);
+        window.sent = *spec;
         window.surface.commit();
+        trace_commit(window, id, seq, "geometry", None, None);
     }
 
-    pub fn ack_configure(&self, id: WidgetId, serial: u32) {
-        if let Some(window) = self.windows.get(&id) {
-            window.layer_surface.ack_configure(serial);
-            window.surface.commit();
-        }
+    pub fn ack_configure(&mut self, id: WidgetId, serial: u32) {
+        let seq = self.next_commit_seq();
+        let Some(window) = self.windows.get_mut(&id) else {
+            return;
+        };
+        window.layer_surface.ack_configure(serial);
+        window.surface.commit();
+        trace_commit(window, id, seq, "ack", None, Some(serial));
     }
 
     /// Returns whether the snapshot was committed to the compositor.
     pub fn present(&mut self, id: WidgetId, snapshot: &Snapshot, wants_frame: bool) -> bool {
+        let seq = self.next_commit_seq();
         let Some(shm) = &self.wl_shm else {
             warn!("widget {id} cannot be presented, wl_shm is unavailable");
             return false;
@@ -584,7 +683,6 @@ impl WaylandState {
             trace!("widget {id} is not ready for a frame, the snapshot is kept");
             return false;
         }
-
         let width = snapshot.size.width;
         let height = snapshot.size.height;
         let stride = width as i32 * 4;
@@ -611,6 +709,7 @@ impl WaylandState {
         window.surface.damage(0, 0, width as i32, height as i32);
         window.surface.commit();
         window.has_buffer = true;
+        trace_commit(window, id, seq, "present", Some((width, height)), None);
         if let Some(pool) = window.pool.as_mut() {
             pool.in_flight.push(buffer);
         }
@@ -1055,5 +1154,37 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(width: u32, height: u32, anchor: u32) -> WidgetSpec {
+        WidgetSpec {
+            width,
+            height,
+            anchor,
+            ..WidgetSpec::default()
+        }
+    }
+
+    #[test]
+    fn a_new_size_is_requested_from_the_compositor() {
+        let sent = spec(100, 100, ANCHOR_TOP);
+        assert!(needs_geometry_request(&sent, &spec(200, 100, ANCHOR_TOP)));
+    }
+
+    #[test]
+    fn a_moved_surface_is_requested_as_well() {
+        let sent = spec(100, 100, ANCHOR_TOP);
+        assert!(needs_geometry_request(&sent, &spec(100, 100, ANCHOR_BOTTOM)));
+    }
+
+    #[test]
+    fn an_unchanged_configuration_is_not_requested_again() {
+        let sent = spec(100, 100, ANCHOR_TOP);
+        assert!(!needs_geometry_request(&sent, &spec(100, 100, ANCHOR_TOP)));
     }
 }
