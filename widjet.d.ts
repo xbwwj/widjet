@@ -15,9 +15,10 @@ declare class WidgetCanvas {
   onclick: ((event: WidgetEvent) => void) | null;
   oncontextmenu: ((event: WidgetEvent) => void) | null;
   onresize: ((event: WidgetEvent) => void) | null;
-  onmenuaction: ((event: WidgetEvent) => void) | null;
   onpointerenter: ((event: WidgetEvent) => void) | null;
+  onpointerover: ((event: WidgetEvent) => void) | null;
   onpointerleave: ((event: WidgetEvent) => void) | null;
+  onpointerout: ((event: WidgetEvent) => void) | null;
   onpointermove: ((event: WidgetEvent) => void) | null;
   onpointerdown: ((event: WidgetEvent) => void) | null;
   onpointerup: ((event: WidgetEvent) => void) | null;
@@ -41,26 +42,62 @@ declare class WidgetCanvas {
   transferControlToOffscreen(): OffscreenCanvas;
 
   /**
-   * Show a native menu for this widget.
+   * Open a popup at (x, y) in widget surface coordinates.
    *
-   * The labels are laid out and drawn by the runtime, and the menu is shown
-   * as a native surface of its own, so it can be larger than the widget.
-   * The selection is delivered as a "menuaction" event whose detail is the
-   * index of the chosen row.
+   * The popup is a surface of its own, so it can be larger than the widget.
+   * The script draws it and receives the pointer events that happen over
+   * it; the runtime only provides the surface.
    */
-  showContextMenu(
-    items: string[],
-    options?: {
-      x?: number;
-      y?: number;
-      fontSize?: number;
-      fontFamily?: string;
-      fontWeight?: number;
-      padding?: number;
-    },
-  ): void;
+  showPopup(options: {
+    x?: number;
+    y?: number;
+    width: number;
+    height: number;
+  }): PopupCanvas;
 
   destroy(): void;
+}
+
+/**
+ * A popup surface the script draws itself.
+ *
+ * The popup receives the pointer events that happen over it, and it is
+ * closed either by the script or by the host.
+ */
+declare class PopupCanvas {
+  readonly popupId: number;
+  /** The widget that opened the popup. */
+  readonly widgetId: number;
+  readonly width: number;
+  readonly height: number;
+  /** True once the popup has been closed. */
+  readonly closed: boolean;
+
+  getContext(contextType: "2d"): CanvasRenderingContext2D | null;
+
+  addEventListener(
+    type: string,
+    listener: (event: WidgetEvent) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: (event: WidgetEvent) => void,
+  ): void;
+  dispatchEvent(event: WidgetEvent): boolean;
+
+  /** Close the popup. Calling it twice is not an error. */
+  close(): void;
+
+  onclick: ((event: WidgetEvent) => void) | null;
+  onpointerenter: ((event: WidgetEvent) => void) | null;
+  onpointerover: ((event: WidgetEvent) => void) | null;
+  onpointermove: ((event: WidgetEvent) => void) | null;
+  onpointerdown: ((event: WidgetEvent) => void) | null;
+  onpointerup: ((event: WidgetEvent) => void) | null;
+  onpointerleave: ((event: WidgetEvent) => void) | null;
+  onpointerout: ((event: WidgetEvent) => void) | null;
+  onclose: ((event: WidgetEvent) => void) | null;
 }
 
 declare class WidgetEvent {
@@ -70,7 +107,7 @@ declare class WidgetEvent {
   readonly defaultPrevented: boolean;
   readonly timeStamp: number;
 
-  /** Extra information, such as the index of the selected menu row. */
+  /** Extra information about the event, such as a popup's row index. */
   readonly detail: number;
 
   /** Surface-local pointer coordinates. */

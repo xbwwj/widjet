@@ -12,8 +12,13 @@ pub struct WidgetState {
     pub spec: WidgetSpec,
     pub revision: u64,
     /// `None` means no native surface has been created yet; otherwise this is
-    /// the desired-state revision currently applied to the native surface.
+    /// the revision whose geometry the compositor has already seen.
     pub applied_revision: Option<u64>,
+    /// The revision that was last handed to the platform.
+    ///
+    /// A revision that is newer than `applied_revision` is a geometry change
+    /// that has not reached the compositor yet.
+    pub requested_revision: Option<u64>,
     /// JS may allocate a WidgetCanvas before asking for a native surface.
     pub materialized: bool,
     /// Current JS-visible size, updated by setters and compositor configure.
@@ -26,6 +31,17 @@ pub struct WidgetState {
     pub wants_animation_frame: bool,
     /// Whether the compositor signalled a frame for this surface.
     pub frame_ready: bool,
+    /// Whether the compositor signalled a frame and the surface may show new
+    /// pixels.
+    ///
+    /// The animation frame callbacks and the presentation consume the same
+    /// signal, so they need a flag of their own.
+    pub present_ready: bool,
+    /// Whether the surface has shown pixels at least once.
+    ///
+    /// A surface without pixels cannot ask for a frame: the compositor may
+    /// never answer a frame request for a surface that has nothing to show.
+    pub presented: bool,
     pub last_animation_frame_ms: Option<f64>,
     pub frame_callback_since_ms: Option<f64>,
     pub watchdog_fallback: bool,
@@ -71,10 +87,13 @@ impl WidgetStore {
                 spec,
                 revision: 1,
                 applied_revision: None,
+                requested_revision: None,
                 materialized: false,
                 size: Size::new(spec.width, spec.height),
                 wants_animation_frame: false,
                 frame_ready: false,
+                present_ready: false,
+                presented: false,
                 last_animation_frame_ms: None,
                 frame_callback_since_ms: None,
                 watchdog_fallback: false,

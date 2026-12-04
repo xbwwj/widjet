@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontWeight, Layout,
@@ -10,9 +11,81 @@ use vello_cpu::{
     peniko::{Color, Fill},
 };
 
+use super::state::resolve_font_families;
 use super::{
     CanvasCommand, FillRule, ImageSource, Size, Snapshot, TextAlign, TextBaseline, TextMetrics,
 };
+
+/// Font stacks that were already logged, so that the diagnostic is not
+/// repeated for every single layout.
+static REPORTED_FONT_STACKS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// `(font stack, text)` pairs that already produced a notdef warning.
+static REPORTED_NOTDEF: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Log the resolved font stack once per distinct CSS font shorthand.
+fn log_font_stack_once(css: &str, families: &[FontFamilyName<'static>]) {
+    let Ok(mut reported) = REPORTED_FONT_STACKS.lock() else {
+        return;
+    };
+    if !reported.insert(css.to_string()) {
+        return;
+    }
+
+    let names: Vec<String> = families.iter().map(|family| family.to_string()).collect();
+    log::debug!("font stack {css:?} resolved to {names:?}");
+}
+
+/// Collect the characters the layout could not render.
+///
+/// Glyph id `0` is the `.notdef` glyph, so a cluster that contains one holds a
+/// character that none of the fonts in the stack can represent.
+fn notdef_characters(layout: &Layout<()>, text: &str) -> Vec<char> {
+    let mut missing = Vec::new();
+
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            if !glyph_run.positioned_glyphs().any(|glyph| glyph.id == 0) {
+                continue;
+            }
+
+            for cluster in glyph_run.run().clusters() {
+                if !cluster.glyphs().any(|glyph| glyph.id == 0) {
+                    continue;
+                }
+                if let Some(slice) = text.get(cluster.text_range()) {
+                    missing.extend(slice.chars());
+                }
+            }
+        }
+    }
+
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+/// Warn once per font stack and text about characters that could not be
+/// rendered.
+fn warn_notdef_once(font_family: &str, text: &str, missing: &[char]) {
+    let Ok(mut reported) = REPORTED_NOTDEF.lock() else {
+        return;
+    };
+    if !reported.insert((font_family.to_string(), text.to_string())) {
+        return;
+    }
+
+    let missing: String = missing.iter().collect();
+    log::warn!(
+        "font stack {font_family:?} cannot render {missing:?} in text {text:?}: the characters \
+         are missing from every font in the stack"
+    );
+}
 
 /// A canvas pixel backend.
 ///
@@ -218,8 +291,13 @@ impl VelloCpuTarget {
         let font_cx = self.font_cx.get_or_insert_with(FontContext::new);
         let layout_cx = self.layout_cx.get_or_insert_with(LayoutContext::new);
         let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
+        // A CSS font shorthand may name several families. Parley picks the
+        // first family of the stack that actually provides a glyph, so the
+        // whole stack has to be passed instead of a single name.
+        let families = resolve_font_families(font_family);
+        log_font_stack_once(font_family, &families);
         builder.push_default(StyleProperty::FontFamily(FontFamily::from(
-            FontFamilyName::named(font_family),
+            families.as_slice(),
         )));
         builder.push_default(StyleProperty::FontSize(font_size.max(1.0)));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(
@@ -229,6 +307,14 @@ impl VelloCpuTarget {
         let mut layout: Layout<()> = builder.build(text);
         layout.break_all_lines(max_width.map(|width| width as f32));
         layout.align(Alignment::Start, AlignmentOptions::default());
+
+        // Report characters that the stack cannot render, so that a missing
+        // font shows up in the log instead of silently turning into tofu.
+        let missing = notdef_characters(&layout, text);
+        if !missing.is_empty() {
+            warn_notdef_once(font_family, text, &missing);
+        }
+
         layout
     }
 
@@ -526,5 +612,21 @@ impl CanvasTarget for VelloCpuTarget {
     ) -> TextMetrics {
         let layout = self.layout_text(text, font_size, font_family, font_weight, max_width);
         self.text_metrics(&layout, font_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Size, VelloCpuTarget};
+
+    #[test]
+    fn layout_with_unknown_font_family_does_not_panic() {
+        let mut target = VelloCpuTarget::new(Size::new(320, 120));
+
+        // The headless test environment may not have a CJK font at all, so
+        // only the absence of a panic and a sane width are asserted here.
+        let layout = target.layout_text("番茄钟 25:00", 32.0, "No Such Font", 400.0, None);
+
+        assert!(layout.width() > 0.0);
     }
 }

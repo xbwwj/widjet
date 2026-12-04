@@ -2,7 +2,6 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     os::fd::AsFd,
-    sync::Arc,
     time::Duration,
 };
 
@@ -25,16 +24,16 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::{
     canvas::{Snapshot, WidgetId, WidgetSpec},
-    platform::{PlatformError, PlatformEvent, PlatformEventSource, PlatformHost, PopupRequest},
+    platform::{
+        POPUP_ID_BASE, PlatformError, PlatformEvent, PlatformEventSource, PlatformHost, PopupId,
+        PopupSpec,
+    },
     task::PointerKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
-
-/// The first widget id used for menu surfaces.
-const MENU_ID_BASE: WidgetId = 1_000_000;
 
 const ANCHOR_TOP: u32 = 0x1;
 const ANCHOR_BOTTOM: u32 = 0x2;
@@ -82,17 +81,12 @@ pub struct WaylandState {
     pointer_focus: Option<WidgetId>,
     pointer_pressed: Option<WidgetId>,
     pointer_buttons: u32,
-    pointer_x: f64,
-    pointer_y: f64,
     events: VecDeque<PlatformEvent>,
-    /// The open menu surfaces: menu id -> the widget that opened it.
-    menus: HashMap<WidgetId, WidgetId>,
-    /// The pixels of the open menu surfaces.
-    menu_content: HashMap<WidgetId, Arc<Snapshot>>,
-    /// The id of the next menu surface.
-    next_menu_id: WidgetId,
-    /// The widget whose menu currently owns the pointer.
-    pointer_in_popup: Option<WidgetId>,
+    /// The open popup surfaces: popup id -> the widget that owns it.
+    popups: HashMap<PopupId, WidgetId>,
+    /// The routing of the pointer between the widget surfaces and the popup
+    /// surfaces.
+    router: PointerRouter,
     /// The number of `wl_surface.commit()` calls made so far.
     ///
     /// The log carries this number so the order of the commits of one
@@ -113,12 +107,14 @@ fn trace_commit(
     step: &str,
     buffer: Option<(u32, u32)>,
     ack: Option<u32>,
+    frame_driven: bool,
 ) {
+    let spec = window.pending_spec.unwrap_or(window.sent);
     trace!(
-        "commit #{seq} widget {id} [{step}] requested {}x{} anchor {:#x} | configured {}x{} | buffer {} | ack {} | mapped {}",
-        window.sent.width,
-        window.sent.height,
-        window.sent.anchor,
+        "commit #{seq} widget {id} [{step}] requested {}x{} anchor {:#x} | configured {}x{} | buffer {} | ack {} | mapped {} | frame driven {}",
+        spec.width,
+        spec.height,
+        spec.anchor,
         window.width,
         window.height,
         match buffer {
@@ -130,6 +126,7 @@ fn trace_commit(
             None => "none".to_string(),
         },
         window.has_buffer,
+        frame_driven,
     );
 }
 
@@ -143,11 +140,23 @@ struct WlWindow {
     layer_surface: ZwlrLayerSurfaceV1,
     width: u32,
     height: u32,
-    /// The configuration that was last requested from the compositor.
+    /// The configuration that the compositor has seen.
     ///
     /// The script thread sends the whole spec on every revision change, so
     /// this is what the next spec is compared against.
     sent: WidgetSpec,
+    /// The configuration that the script asked for but that did not reach
+    /// the compositor yet.
+    ///
+    /// It is applied by the next buffer, so the new geometry and the new
+    /// pixels arrive in one commit.
+    pending_spec: Option<WidgetSpec>,
+    /// Whether the compositor answered a frame callback since the last
+    /// commit.
+    ///
+    /// This is what tells a frame driven commit apart from a commit that only
+    /// carried the first buffer of a surface.
+    frame_callback_done: bool,
     anchor: u32,
     margin_top: i32,
     margin_right: i32,
@@ -320,6 +329,201 @@ fn needs_geometry_request(sent: &WidgetSpec, next: &WidgetSpec) -> bool {
     sent != next
 }
 
+/// The kind of surface a pointer event belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    /// A surface of a widget.
+    Widget(WidgetId),
+    /// A surface of a popup.
+    Popup(PopupId),
+    /// A surface that is neither, e.g. one that is already gone.
+    Unknown,
+}
+
+/// Where a pointer event has to be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerTarget {
+    Widget(WidgetId),
+    Popup(PopupId),
+    None,
+}
+
+/// What an enter on a surface means for the popup layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnterDecision {
+    /// The pointer entered a popup surface: the popup owns the pointer.
+    EnterPopup(PopupId),
+    /// The pointer entered a widget surface while popups were open. They all
+    /// close, and the press that follows belongs to the outside click.
+    OutsideClick {
+        widget_id: WidgetId,
+        close: Vec<PopupId>,
+    },
+    /// The pointer entered a widget surface and no popup is open.
+    EnterWidget(WidgetId),
+    /// The surface is unknown, so there is nothing to report.
+    None,
+}
+
+/// What a leave on a surface means for the popup layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveDecision {
+    /// The pointer left a popup surface.
+    LeftPopup(PopupId),
+    /// The pointer left a widget surface.
+    LeftWidget(WidgetId),
+    /// The surface is unknown, so there is nothing to report.
+    None,
+}
+
+/// The routing of the pointer between the widget surfaces and the popup
+/// surfaces.
+///
+/// The rules live here, free of any Wayland type, so that they can be
+/// tested without a compositor.
+#[derive(Debug, Default)]
+struct PointerRouter {
+    /// The popup whose surface owns the pointer.
+    pointer_in_popup: Option<PopupId>,
+    /// The widget whose next press has to be swallowed, because the press
+    /// outside of a popup closed it.
+    swallow_next_press: Option<WidgetId>,
+    /// The pointer position inside the widget surface.
+    widget_x: f64,
+    widget_y: f64,
+    /// The pointer position inside the popup surface.
+    popup_x: f64,
+    popup_y: f64,
+    /// Whether the left button is held down inside the popup.
+    popup_pressed: bool,
+}
+
+impl PointerRouter {
+    /// Decide what an enter on a surface means.
+    fn enter(&mut self, surface: SurfaceKind, open_popups: &[PopupId]) -> EnterDecision {
+        match surface {
+            SurfaceKind::Popup(popup_id) => {
+                self.pointer_in_popup = Some(popup_id);
+                self.popup_pressed = false;
+                EnterDecision::EnterPopup(popup_id)
+            }
+            SurfaceKind::Widget(widget_id) => {
+                if open_popups.is_empty() {
+                    return EnterDecision::EnterWidget(widget_id);
+                }
+                // The press that follows an outside click belongs to the
+                // click, not to the widget underneath the popup.
+                self.swallow_next_press = Some(widget_id);
+                EnterDecision::OutsideClick {
+                    widget_id,
+                    close: open_popups.to_vec(),
+                }
+            }
+            SurfaceKind::Unknown => EnterDecision::None,
+        }
+    }
+
+    /// Decide what a leave on a surface means.
+    ///
+    /// A popup that the pointer has left does not own the pointer anymore:
+    /// a click outside must not be attributed to it.
+    fn leave(&mut self, surface: SurfaceKind) -> LeaveDecision {
+        match surface {
+            SurfaceKind::Popup(popup_id) => {
+                self.forget_popup(popup_id);
+                self.popup_pressed = false;
+                LeaveDecision::LeftPopup(popup_id)
+            }
+            SurfaceKind::Widget(widget_id) => LeaveDecision::LeftWidget(widget_id),
+            SurfaceKind::Unknown => LeaveDecision::None,
+        }
+    }
+
+    /// Forget a popup: it does not own the pointer anymore.
+    fn forget_popup(&mut self, popup_id: PopupId) {
+        if self.pointer_in_popup == Some(popup_id) {
+            self.pointer_in_popup = None;
+        }
+    }
+
+    /// Where a pointer event has to be delivered.
+    ///
+    /// A popup that owns the pointer takes every event: the widget
+    /// underneath must not see the click that belongs to the popup.
+    fn target(&self, widget_focus: Option<WidgetId>) -> PointerTarget {
+        if let Some(popup_id) = self.pointer_in_popup {
+            return PointerTarget::Popup(popup_id);
+        }
+        match widget_focus {
+            Some(widget_id) => PointerTarget::Widget(widget_id),
+            None => PointerTarget::None,
+        }
+    }
+
+    /// The pointer position inside the surface of the target.
+    ///
+    /// The widget and the popup have their own coordinates: the position of
+    /// the widget surface underneath must not leak into a popup event.
+    fn position(&self, target: PointerTarget) -> (f64, f64) {
+        match target {
+            PointerTarget::Popup(_) => (self.popup_x, self.popup_y),
+            PointerTarget::Widget(_) => (self.widget_x, self.widget_y),
+            PointerTarget::None => (0.0, 0.0),
+        }
+    }
+
+    fn set_widget_position(&mut self, x: f64, y: f64) {
+        self.widget_x = x;
+        self.widget_y = y;
+    }
+
+    fn set_popup_position(&mut self, x: f64, y: f64) {
+        self.popup_x = x;
+        self.popup_y = y;
+    }
+
+    /// Whether the press of the widget has to be swallowed.
+    fn swallows(&self, widget_id: WidgetId) -> bool {
+        self.swallow_next_press == Some(widget_id)
+    }
+
+    /// The swallowed press is over: the next press is delivered again.
+    fn finish_swallow(&mut self, widget_id: WidgetId) {
+        if self.swallow_next_press == Some(widget_id) {
+            self.swallow_next_press = None;
+        }
+    }
+
+    /// Whether the left button is held down inside the popup.
+    fn popup_pressed(&self) -> bool {
+        self.popup_pressed
+    }
+
+    /// Remember that the left button is held down inside the popup.
+    fn set_popup_pressed(&mut self, pressed: bool) {
+        self.popup_pressed = pressed;
+    }
+}
+
+/// The pointer kinds a button event inside a popup produces.
+///
+/// A popup reports the same kinds as a widget, so the script can use one
+/// set of handlers for both.
+fn popup_button_kinds(dom_button: u32, pressed: bool, was_pressed: bool) -> Vec<PointerKind> {
+    if pressed {
+        let mut kinds = vec![PointerKind::Down];
+        if dom_button == 2 {
+            kinds.push(PointerKind::ContextMenu);
+        }
+        return kinds;
+    }
+    let mut kinds = vec![PointerKind::Up];
+    if dom_button == 0 && was_pressed {
+        kinds.push(PointerKind::Click);
+    }
+    kinds
+}
+
 impl WaylandState {
     pub fn new(qh: QueueHandle<WaylandState>) -> Self {
         Self {
@@ -333,39 +537,42 @@ impl WaylandState {
             pointer_focus: None,
             pointer_pressed: None,
             pointer_buttons: 0,
-            pointer_x: 0.0,
-            pointer_y: 0.0,
             events: VecDeque::new(),
-            menus: HashMap::new(),
-            menu_content: HashMap::new(),
-            next_menu_id: MENU_ID_BASE,
-            pointer_in_popup: None,
+            popups: HashMap::new(),
+            router: PointerRouter::default(),
             commit_seq: 0,
         }
     }
 
-    /// Show a native menu for a widget.
+    /// Show a popup surface for a widget.
     ///
-    /// The menu is a layer surface of its own, so it can be larger than the
+    /// The popup is a layer surface of its own, so it can be larger than the
     /// widget it belongs to. It is anchored like the widget and offset by the
     /// position of the click.
     ///
-    /// The pixels come from the script: the script draws the menu into a
-    /// canvas and the backend only has to blit it.
+    /// The popup carries no pixels: the script draws it into a canvas and
+    /// presents it to the popup surface.
     pub fn show_popup(
         &mut self,
         widget_id: WidgetId,
-        request: &PopupRequest,
+        popup_id: PopupId,
+        spec: &PopupSpec,
     ) -> Result<(), PlatformError> {
-        self.close_menu();
+        if popup_id < POPUP_ID_BASE {
+            warn!(
+                "the popup id {popup_id} is below the popup id base, it may collide with a widget id"
+            );
+        }
+        // A popup that is opened again under the same id is replaced.
+        self.close_popup_surface(popup_id, false);
 
         let Some(parent) = self.windows.get(&widget_id) else {
             return Err(PlatformError::new("the widget has no surface"));
         };
 
-        let mut spec = WidgetSpec {
-            width: request.width,
-            height: request.height,
+        let mut widget_spec = WidgetSpec {
+            width: spec.width,
+            height: spec.height,
             anchor: parent.anchor,
             exclusive_zone: 0,
             margin_top: parent.margin_top,
@@ -374,73 +581,73 @@ impl WaylandState {
             margin_left: parent.margin_left,
         };
 
-        // Offset the menu by the click position on the anchored edges.
-        if spec.anchor & ANCHOR_LEFT != 0 {
-            spec.margin_left += request.x;
+        // Offset the popup by the click position on the anchored edges.
+        if widget_spec.anchor & ANCHOR_LEFT != 0 {
+            widget_spec.margin_left += spec.x;
         }
-        if spec.anchor & ANCHOR_RIGHT != 0 {
-            spec.margin_right -= request.x;
+        if widget_spec.anchor & ANCHOR_RIGHT != 0 {
+            widget_spec.margin_right -= spec.x;
         }
-        if spec.anchor & ANCHOR_TOP != 0 {
-            spec.margin_top += request.y;
+        if widget_spec.anchor & ANCHOR_TOP != 0 {
+            widget_spec.margin_top += spec.y;
         }
-        if spec.anchor & ANCHOR_BOTTOM != 0 {
-            spec.margin_bottom -= request.y;
+        if widget_spec.anchor & ANCHOR_BOTTOM != 0 {
+            widget_spec.margin_bottom -= spec.y;
         }
 
-        let menu_id = self.next_menu_id;
-        self.next_menu_id += 1;
-        debug!("opening the popup {menu_id} for widget {widget_id}");
+        debug!("opening the popup {popup_id} for widget {widget_id}");
 
-        self.create_widget(menu_id, &spec);
-        self.menus.insert(menu_id, widget_id);
-        self.menu_content.insert(menu_id, request.content.clone());
+        self.create_widget(popup_id, &widget_spec);
+        self.popups.insert(popup_id, widget_id);
         Ok(())
     }
 
-    /// Close the menu of a widget.
-    pub fn close_popup(&mut self, widget_id: WidgetId) {
-        let menus: Vec<WidgetId> = self
-            .menus
+    /// Close a popup surface.
+    pub fn close_popup(&mut self, popup_id: PopupId) {
+        self.close_popup_surface(popup_id, false);
+    }
+
+    /// Close every popup of a widget.
+    fn close_popups_of(&mut self, widget_id: WidgetId) {
+        let popups: Vec<PopupId> = self
+            .popups
             .iter()
             .filter(|(_, owner)| **owner == widget_id)
-            .map(|(menu_id, _)| *menu_id)
+            .map(|(popup_id, _)| *popup_id)
             .collect();
-        for menu_id in menus {
-            self.close_menu_surface(menu_id);
+        for popup_id in popups {
+            self.close_popup_surface(popup_id, true);
         }
     }
 
-    /// Close every open menu.
-    fn close_menu(&mut self) {
-        let menus: Vec<WidgetId> = self.menus.keys().copied().collect();
-        for menu_id in menus {
-            self.close_menu_surface(menu_id);
-        }
-    }
-
-    fn close_menu_surface(&mut self, menu_id: WidgetId) {
-        self.menus.remove(&menu_id);
-        self.menu_content.remove(&menu_id);
-        if let Some(window) = self.windows.remove(&menu_id) {
+    /// Close a popup surface.
+    ///
+    /// The notify flag tells the script thread that the popup went away on
+    /// its own, so it can close the canvas that belongs to it.
+    fn close_popup_surface(&mut self, popup_id: PopupId, notify: bool) {
+        self.popups.remove(&popup_id);
+        // The popup does not own the pointer anymore.
+        self.router.forget_popup(popup_id);
+        if let Some(mut window) = self.windows.remove(&popup_id) {
+            // The buffers that the compositor still holds have to be
+            // destroyed: dropping the pool only releases the mapping.
+            if let Some(pool) = window.pool.as_mut() {
+                for buffer in pool.in_flight.drain(..) {
+                    buffer.destroy();
+                }
+            }
             window.layer_surface.destroy();
             window.surface.destroy();
         }
-        if self.pointer_in_popup.is_some() {
-            self.pointer_in_popup = None;
+        if notify {
+            self.events
+                .push_back(PlatformEvent::PopupClosed { popup_id });
         }
     }
 
-    /// The widget whose menu owns the given surface.
-    fn menu_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<WidgetId> {
-        self.menus
-            .iter()
-            .find(|(menu_id, _)| {
-                self.windows
-                    .get(menu_id)
-                    .is_some_and(|window| window.surface.id() == surface.id())
-            })
-            .map(|(_, owner)| *owner)
+    /// Whether the id belongs to a popup surface.
+    fn is_popup(&self, widget_id: WidgetId) -> bool {
+        self.popups.contains_key(&widget_id)
     }
 
     fn take_events(&mut self) -> Vec<PlatformEvent> {
@@ -458,6 +665,26 @@ impl WaylandState {
     ) {
         self.events.push_back(PlatformEvent::Pointer {
             widget_id,
+            kind,
+            x,
+            y,
+            button,
+            buttons,
+        });
+    }
+
+    /// Report a pointer event of a popup to the script thread.
+    fn push_popup_pointer(
+        &mut self,
+        popup_id: PopupId,
+        kind: PointerKind,
+        x: f64,
+        y: f64,
+        button: u32,
+        buttons: u32,
+    ) {
+        self.events.push_back(PlatformEvent::PopupPointer {
+            popup_id,
             kind,
             x,
             y,
@@ -490,11 +717,6 @@ impl WaylandState {
             window.height = height;
         }
 
-        // A menu surface shows the pixels the script drew for it.
-        if let Some(content) = self.menu_content.get(&widget_id).cloned() {
-            self.present(widget_id, &content, false);
-        }
-
         self.events.push_back(PlatformEvent::Resized {
             widget_id,
             width,
@@ -505,8 +727,31 @@ impl WaylandState {
     fn widget_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<WidgetId> {
         self.windows
             .iter()
+            // A popup surface is not a widget: its events belong to the
+            // popup, not to the widget that opened it.
+            .filter(|(widget_id, _)| !self.popups.contains_key(widget_id))
             .find(|(_, window)| window.surface.id() == surface.id())
             .map(|(widget_id, _)| *widget_id)
+    }
+
+    /// The popup whose surface this is.
+    fn popup_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<PopupId> {
+        self.popups.keys().copied().find(|popup_id| {
+            self.windows
+                .get(popup_id)
+                .is_some_and(|window| window.surface.id() == surface.id())
+        })
+    }
+
+    /// The kind of the surface a pointer event belongs to.
+    fn surface_kind(&self, surface: &wl_surface::WlSurface) -> SurfaceKind {
+        if let Some(popup_id) = self.popup_for_surface(surface) {
+            return SurfaceKind::Popup(popup_id);
+        }
+        match self.widget_for_surface(surface) {
+            Some(widget_id) => SurfaceKind::Widget(widget_id),
+            None => SurfaceKind::Unknown,
+        }
     }
 
     pub fn create_widget(&mut self, id: WidgetId, spec: &WidgetSpec) {
@@ -552,6 +797,8 @@ impl WaylandState {
                 width: spec.width,
                 height: spec.height,
                 sent: *spec,
+                pending_spec: None,
+                frame_callback_done: false,
                 anchor: spec.anchor,
                 margin_top: spec.margin_top,
                 margin_right: spec.margin_right,
@@ -567,6 +814,15 @@ impl WaylandState {
 
     pub fn destroy_widget(&mut self, id: WidgetId) {
         debug!("destroying the layer surface of widget {id}");
+        // A popup belongs to the widget that opened it: it must not stay
+        // behind when the widget goes away.
+        self.close_popups_of(id);
+        // A popup surface that the compositor closed is a popup that is gone.
+        if self.popups.remove(&id).is_some() {
+            self.router.forget_popup(id);
+            self.events
+                .push_back(PlatformEvent::PopupClosed { popup_id: id });
+        }
         if self.pointer_focus == Some(id) {
             self.pointer_focus = None;
         }
@@ -601,16 +857,19 @@ impl WaylandState {
             return;
         };
         trace!("requesting a frame callback for widget {widget_id}");
-        if window.configured && window.has_buffer && window.frame_callback.is_none() {
+        // A frame request only takes effect at the next commit. The request
+        // is allowed before the first buffer, because a compositor may never
+        // answer a frame request for a surface that showed nothing yet.
+        // The pending geometry is not applied here: it travels with the next
+        // buffer, so the bare commit stays empty.
+        if window.configured && window.frame_callback.is_none() {
             window.frame_callback = Some(
                 window
                     .surface
                     .frame(&qh, FrameRequest { widget: widget_id }),
             );
-            // A bare commit never acknowledges a configure, so it cannot
-            // apply a geometry that still waits for its buffer.
             window.surface.commit();
-            trace_commit(window, widget_id, seq, "frame", None, None);
+            trace_commit(window, widget_id, seq, "frame", None, None, false);
         }
     }
 
@@ -630,6 +889,7 @@ impl WaylandState {
             .is_some_and(|in_flight| in_flight.id() == callback.id());
         if matches {
             window.frame_callback = None;
+            window.frame_callback_done = true;
             trace!("the frame callback of widget {widget} finished");
         }
         matches
@@ -638,24 +898,25 @@ impl WaylandState {
     /// Apply a complete desired widget configuration. ScriptThread calls this
     /// only when the corresponding CanvasStore revision changes.
     ///
-    /// The requests are committed on their own, and `present` attaches the
-    /// buffer that matches them afterwards.
+    /// The requests are not sent here. The geometry travels with the next
+    /// buffer, so the compositor learns about the new size and the new pixels
+    /// in one commit, and the surface never shows a buffer at the geometry of
+    /// the frame before.
     pub fn update_widget(&mut self, id: WidgetId, spec: &WidgetSpec) {
-        let seq = self.next_commit_seq();
         let Some(window) = self.windows.get_mut(&id) else {
             warn!("widget {id} cannot be updated, it has no surface");
             return;
         };
-        debug!("updating the layer surface of widget {id} ({}x{})", spec.width, spec.height);
         window.anchor = spec.anchor;
-        if !needs_geometry_request(&window.sent, spec) {
+        let current = window.pending_spec.unwrap_or(window.sent);
+        if !needs_geometry_request(&current, spec) {
             return;
         }
-
-        window.apply_geometry(spec);
-        window.sent = *spec;
-        window.surface.commit();
-        trace_commit(window, id, seq, "geometry", None, None);
+        debug!("updating the layer surface of widget {id} ({}x{})", spec.width, spec.height);
+        window.pending_spec = Some(*spec);
+        // A popup is anchored to its widget: a new geometry would leave the
+        // popup behind at the old place.
+        self.close_popups_of(id);
     }
 
     pub fn ack_configure(&mut self, id: WidgetId, serial: u32) {
@@ -665,7 +926,7 @@ impl WaylandState {
         };
         window.layer_surface.ack_configure(serial);
         window.surface.commit();
-        trace_commit(window, id, seq, "ack", None, Some(serial));
+        trace_commit(window, id, seq, "ack", None, Some(serial), false);
     }
 
     /// Returns whether the snapshot was committed to the compositor.
@@ -679,9 +940,24 @@ impl WaylandState {
         let Some(window) = self.windows.get_mut(&id) else {
             return false;
         };
-        if !window.configured || snapshot.size.is_empty() {
+        if !window.configured {
             trace!("widget {id} is not ready for a frame, the snapshot is kept");
             return false;
+        }
+        if snapshot.size.is_empty() {
+            // There is no buffer to attach, but the geometry still has to
+            // reach the compositor: a size or an anchor that never travels
+            // would leave the surface where the previous frame put it.
+            let Some(spec) = window.pending_spec else {
+                trace!("widget {id} is not ready for a frame, the snapshot is kept");
+                return false;
+            };
+            window.apply_geometry(&spec);
+            window.sent = spec;
+            window.pending_spec = None;
+            window.surface.commit();
+            trace_commit(window, id, seq, "geometry", None, None, false);
+            return true;
         }
         let width = snapshot.size.width;
         let height = snapshot.size.height;
@@ -705,11 +981,23 @@ impl WaylandState {
             window.frame_callback = Some(window.surface.frame(&qh, FrameRequest { widget: id }));
         }
 
+        // The geometry goes out with the buffer, so one commit carries the
+        // new size and the new pixels.
+        if let Some(spec) = window.pending_spec {
+            window.apply_geometry(&spec);
+            window.sent = spec;
+            window.pending_spec = None;
+        }
+
         window.surface.attach(Some(&buffer), 0, 0);
         window.surface.damage(0, 0, width as i32, height as i32);
         window.surface.commit();
         window.has_buffer = true;
-        trace_commit(window, id, seq, "present", Some((width, height)), None);
+        // The compositor answered a frame callback, so this commit is the one
+        // the script thread waited for.
+        let frame_driven = window.frame_callback_done;
+        window.frame_callback_done = false;
+        trace_commit(window, id, seq, "present", Some((width, height)), None, frame_driven);
         if let Some(pool) = window.pool.as_mut() {
             pool.in_flight.push(buffer);
         }
@@ -819,13 +1107,14 @@ impl PlatformHost for WaylandPlatform {
     fn show_popup(
         &mut self,
         widget_id: WidgetId,
-        request: &PopupRequest,
+        popup_id: PopupId,
+        spec: &PopupSpec,
     ) -> Result<(), PlatformError> {
-        self.state.show_popup(widget_id, request)
+        self.state.show_popup(widget_id, popup_id, spec)
     }
 
-    fn close_popup(&mut self, widget_id: WidgetId) {
-        self.state.close_popup(widget_id);
+    fn close_popup(&mut self, popup_id: PopupId) {
+        self.state.close_popup(popup_id);
     }
 }
 
@@ -877,10 +1166,15 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, WidgetId> for WaylandSt
                 height,
             } => state.handle_configure(*widget_id, serial, width, height),
             zwlr_layer_surface_v1::Event::Closed => {
+                // A popup that the compositor closed is reported as a closed
+                // popup, not as a closed widget.
+                let is_popup = state.is_popup(*widget_id);
                 state.destroy_widget(*widget_id);
-                state.events.push_back(PlatformEvent::Closed {
-                    widget_id: *widget_id,
-                });
+                if !is_popup {
+                    state.events.push_back(PlatformEvent::Closed {
+                        widget_id: *widget_id,
+                    });
+                }
             }
             _ => {}
         }
@@ -1003,39 +1297,87 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                state.pointer_x = surface_x;
-                state.pointer_y = surface_y;
-
-                // The pointer is over a menu: its events belong to the menu,
-                // not to the widget underneath.
-                if let Some(owner) = state.menu_for_surface(&surface) {
-                    state.pointer_in_popup = Some(owner);
-                    return;
-                }
-
-                let widget_id = state.widget_for_surface(&surface);
-                state.pointer_focus = widget_id;
-                if let Some(widget_id) = widget_id {
-                    state.push_pointer(
-                        widget_id,
-                        PointerKind::Enter,
-                        surface_x,
-                        surface_y,
-                        0,
-                        state.pointer_buttons,
-                    );
+                let surface_kind = state.surface_kind(&surface);
+                let open_popups: Vec<PopupId> = state.popups.keys().copied().collect();
+                let decision = state.router.enter(surface_kind, &open_popups);
+                match decision {
+                    EnterDecision::EnterPopup(popup_id) => {
+                        // The pointer is over a popup: its events belong to
+                        // the popup, not to the widget underneath.
+                        state.router.set_popup_position(surface_x, surface_y);
+                        state.push_popup_pointer(
+                            popup_id,
+                            PointerKind::Enter,
+                            surface_x,
+                            surface_y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    EnterDecision::OutsideClick { widget_id, close } => {
+                        state.router.set_widget_position(surface_x, surface_y);
+                        state.pointer_focus = Some(widget_id);
+                        // The click outside closes the open popups.
+                        for popup_id in close {
+                            state.close_popup_surface(popup_id, true);
+                        }
+                        state.push_pointer(
+                            widget_id,
+                            PointerKind::Enter,
+                            surface_x,
+                            surface_y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    EnterDecision::EnterWidget(widget_id) => {
+                        state.router.set_widget_position(surface_x, surface_y);
+                        state.pointer_focus = Some(widget_id);
+                        state.push_pointer(
+                            widget_id,
+                            PointerKind::Enter,
+                            surface_x,
+                            surface_y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    EnterDecision::None => {}
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
-                if let Some(widget_id) = state.pointer_focus.take() {
-                    state.push_pointer(
-                        widget_id,
-                        PointerKind::Leave,
-                        state.pointer_x,
-                        state.pointer_y,
-                        0,
-                        state.pointer_buttons,
-                    );
+            wl_pointer::Event::Leave { surface, .. } => {
+                let surface_kind = state.surface_kind(&surface);
+                let decision = state.router.leave(surface_kind);
+                match decision {
+                    LeaveDecision::LeftPopup(popup_id) => {
+                        let (x, y) = state.router.position(PointerTarget::Popup(popup_id));
+                        state.push_popup_pointer(
+                            popup_id,
+                            PointerKind::Leave,
+                            x,
+                            y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    LeaveDecision::LeftWidget(widget_id) => {
+                        let (x, y) = state.router.position(PointerTarget::Widget(widget_id));
+                        if state.pointer_focus.take() == Some(widget_id) {
+                            state.push_pointer(
+                                widget_id,
+                                PointerKind::Leave,
+                                x,
+                                y,
+                                0,
+                                state.pointer_buttons,
+                            );
+                        }
+                        // The swallowed press belonged to the click that
+                        // closed the popup: it must not swallow a later
+                        // press on the same widget.
+                        state.router.finish_swallow(widget_id);
+                    }
+                    LeaveDecision::None => {}
                 }
                 state.pointer_pressed = None;
             }
@@ -1044,27 +1386,31 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                state.pointer_x = surface_x;
-                state.pointer_y = surface_y;
-                if let Some(widget_id) = state.pointer_in_popup {
-                    state.events.push_back(PlatformEvent::PopupPointer {
-                        widget_id,
-                        x: surface_x as f32,
-                        y: surface_y as f32,
-                        button: 0,
-                        pressed: false,
-                    });
-                    return;
-                }
-                if let Some(widget_id) = state.pointer_focus {
-                    state.push_pointer(
-                        widget_id,
-                        PointerKind::Move,
-                        surface_x,
-                        surface_y,
-                        0,
-                        state.pointer_buttons,
-                    );
+                let target = state.router.target(state.pointer_focus);
+                match target {
+                    PointerTarget::Popup(popup_id) => {
+                        state.router.set_popup_position(surface_x, surface_y);
+                        state.push_popup_pointer(
+                            popup_id,
+                            PointerKind::Move,
+                            surface_x,
+                            surface_y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    PointerTarget::Widget(widget_id) => {
+                        state.router.set_widget_position(surface_x, surface_y);
+                        state.push_pointer(
+                            widget_id,
+                            PointerKind::Move,
+                            surface_x,
+                            surface_y,
+                            0,
+                            state.pointer_buttons,
+                        );
+                    }
+                    PointerTarget::None => {}
                 }
             }
             wl_pointer::Event::Button {
@@ -1078,78 +1424,96 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     BTN_MIDDLE => (4, 1),
                     _ => return,
                 };
-
-                // A click inside a menu selects a row.
-                if let Some(widget_id) = state.pointer_in_popup {
-                    let pressed = matches!(
-                        button_state,
-                        WEnum::Value(wl_pointer::ButtonState::Pressed)
-                    );
-                    state.events.push_back(PlatformEvent::PopupPointer {
-                        widget_id,
-                        x: state.pointer_x as f32,
-                        y: state.pointer_y as f32,
-                        button: dom_button,
-                        pressed,
-                    });
-                    return;
+                let pressed = match button_state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => true,
+                    WEnum::Value(wl_pointer::ButtonState::Released) => false,
+                    _ => return,
+                };
+                if pressed {
+                    state.pointer_buttons |= mask;
+                } else {
+                    state.pointer_buttons &= !mask;
                 }
 
-                let Some(widget_id) = state.pointer_focus else {
-                    return;
-                };
-
-                match button_state {
-                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
-                        state.pointer_buttons |= mask;
-                        state.push_pointer(
-                            widget_id,
-                            PointerKind::Down,
-                            state.pointer_x,
-                            state.pointer_y,
-                            dom_button,
-                            state.pointer_buttons,
-                        );
-
-                        if dom_button == 0 {
-                            state.pointer_pressed = Some(widget_id);
-                        } else if dom_button == 2 {
-                            state.push_pointer(
-                                widget_id,
-                                PointerKind::ContextMenu,
-                                state.pointer_x,
-                                state.pointer_y,
-                                dom_button,
-                                state.pointer_buttons,
-                            );
-                        }
-                    }
-                    WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        state.pointer_buttons &= !mask;
-                        state.push_pointer(
-                            widget_id,
-                            PointerKind::Up,
-                            state.pointer_x,
-                            state.pointer_y,
-                            dom_button,
-                            state.pointer_buttons,
-                        );
-
-                        if dom_button == 0 && state.pointer_pressed == Some(widget_id) {
-                            state.push_pointer(
-                                widget_id,
-                                PointerKind::Click,
-                                state.pointer_x,
-                                state.pointer_y,
+                let target = state.router.target(state.pointer_focus);
+                match target {
+                    // A click inside a popup belongs to the popup.
+                    PointerTarget::Popup(popup_id) => {
+                        let (x, y) = state.router.position(PointerTarget::Popup(popup_id));
+                        let was_pressed = state.router.popup_pressed();
+                        for kind in popup_button_kinds(dom_button, pressed, was_pressed) {
+                            state.push_popup_pointer(
+                                popup_id,
+                                kind,
+                                x,
+                                y,
                                 dom_button,
                                 state.pointer_buttons,
                             );
                         }
                         if dom_button == 0 {
-                            state.pointer_pressed = None;
+                            state.router.set_popup_pressed(pressed);
                         }
                     }
-                    _ => {}
+                    PointerTarget::Widget(widget_id) => {
+                        let (x, y) = state.router.position(PointerTarget::Widget(widget_id));
+                        if state.router.swallows(widget_id) {
+                            // The press closed the popup: it belongs to the
+                            // outside click and not to the widget.
+                            if !pressed {
+                                state.router.finish_swallow(widget_id);
+                            }
+                            return;
+                        }
+
+                        if pressed {
+                            state.push_pointer(
+                                widget_id,
+                                PointerKind::Down,
+                                x,
+                                y,
+                                dom_button,
+                                state.pointer_buttons,
+                            );
+
+                            if dom_button == 0 {
+                                state.pointer_pressed = Some(widget_id);
+                            } else if dom_button == 2 {
+                                state.push_pointer(
+                                    widget_id,
+                                    PointerKind::ContextMenu,
+                                    x,
+                                    y,
+                                    dom_button,
+                                    state.pointer_buttons,
+                                );
+                            }
+                        } else {
+                            state.push_pointer(
+                                widget_id,
+                                PointerKind::Up,
+                                x,
+                                y,
+                                dom_button,
+                                state.pointer_buttons,
+                            );
+
+                            if dom_button == 0 && state.pointer_pressed == Some(widget_id) {
+                                state.push_pointer(
+                                    widget_id,
+                                    PointerKind::Click,
+                                    x,
+                                    y,
+                                    dom_button,
+                                    state.pointer_buttons,
+                                );
+                            }
+                            if dom_button == 0 {
+                                state.pointer_pressed = None;
+                            }
+                        }
+                    }
+                    PointerTarget::None => {}
                 }
             }
             _ => {}
@@ -1186,5 +1550,97 @@ mod tests {
     fn an_unchanged_configuration_is_not_requested_again() {
         let sent = spec(100, 100, ANCHOR_TOP);
         assert!(!needs_geometry_request(&sent, &spec(100, 100, ANCHOR_TOP)));
+    }
+
+    #[test]
+    fn a_leave_of_a_popup_surface_clears_the_pointer() {
+        let mut router = PointerRouter::default();
+        let decision = router.enter(SurfaceKind::Popup(42), &[]);
+        assert_eq!(decision, EnterDecision::EnterPopup(42));
+        assert_eq!(router.pointer_in_popup, Some(42));
+
+        let decision = router.leave(SurfaceKind::Popup(42));
+        assert_eq!(decision, LeaveDecision::LeftPopup(42));
+        assert_eq!(router.pointer_in_popup, None);
+    }
+
+    #[test]
+    fn a_leave_of_a_widget_surface_keeps_the_pointer_in_the_popup() {
+        let mut router = PointerRouter::default();
+        router.enter(SurfaceKind::Popup(42), &[]);
+
+        let decision = router.leave(SurfaceKind::Widget(7));
+        assert_eq!(decision, LeaveDecision::LeftWidget(7));
+        assert_eq!(router.pointer_in_popup, Some(42));
+    }
+
+    #[test]
+    fn the_position_of_a_widget_does_not_leak_into_a_popup() {
+        let mut router = PointerRouter::default();
+        router.set_widget_position(10.0, 20.0);
+        router.set_popup_position(3.0, 4.0);
+
+        let target = router.target(Some(7));
+        assert_eq!(target, PointerTarget::Widget(7));
+        assert_eq!(router.position(target), (10.0, 20.0));
+
+        router.enter(SurfaceKind::Popup(42), &[]);
+        let target = router.target(Some(7));
+        assert_eq!(target, PointerTarget::Popup(42));
+        assert_eq!(router.position(target), (3.0, 4.0));
+    }
+
+    #[test]
+    fn a_click_outside_a_popup_closes_it_and_swallows_the_press() {
+        let mut router = PointerRouter::default();
+        router.enter(SurfaceKind::Popup(42), &[]);
+
+        let decision = router.enter(SurfaceKind::Widget(7), &[42]);
+        assert_eq!(
+            decision,
+            EnterDecision::OutsideClick {
+                widget_id: 7,
+                close: vec![42],
+            }
+        );
+        assert!(router.swallows(7));
+
+        // The press is swallowed, the release ends the swallowing.
+        router.finish_swallow(7);
+        assert!(!router.swallows(7));
+    }
+
+    #[test]
+    fn an_enter_without_an_open_popup_does_not_swallow_the_press() {
+        let mut router = PointerRouter::default();
+        let decision = router.enter(SurfaceKind::Widget(7), &[]);
+        assert_eq!(decision, EnterDecision::EnterWidget(7));
+        assert!(!router.swallows(7));
+    }
+
+    #[test]
+    fn a_closed_popup_does_not_take_the_pointer_of_another_popup() {
+        let mut router = PointerRouter::default();
+        router.enter(SurfaceKind::Popup(42), &[]);
+
+        router.forget_popup(43);
+        assert_eq!(router.pointer_in_popup, Some(42));
+
+        router.forget_popup(42);
+        assert_eq!(router.pointer_in_popup, None);
+    }
+
+    #[test]
+    fn a_popup_reports_the_same_kinds_as_a_widget() {
+        assert_eq!(popup_button_kinds(0, true, false), vec![PointerKind::Down]);
+        assert_eq!(
+            popup_button_kinds(2, true, false),
+            vec![PointerKind::Down, PointerKind::ContextMenu]
+        );
+        assert_eq!(
+            popup_button_kinds(0, false, true),
+            vec![PointerKind::Up, PointerKind::Click]
+        );
+        assert_eq!(popup_button_kinds(0, false, false), vec![PointerKind::Up]);
     }
 }

@@ -14,6 +14,8 @@ pub mod store;
 pub mod target;
 pub mod widget;
 
+use crate::platform::PopupId;
+
 pub use command::{CanvasCommand, FillRule, ImageSource};
 pub use store::CanvasStore;
 pub use widget::WidgetStore;
@@ -113,6 +115,12 @@ impl Size {
 pub enum CanvasOwner {
     Onscreen { widget: WidgetId },
     Offscreen { placeholder: Option<WidgetId> },
+    /// A popup surface.
+    ///
+    /// A popup has no widget of its own: it is anchored to the widget that
+    /// opened it, but it lives outside that surface and has a lifetime of
+    /// its own.
+    Popup { popup: PopupId },
     Detached,
 }
 
@@ -121,6 +129,9 @@ impl CanvasOwner {
         match self {
             CanvasOwner::Onscreen { widget } => Some(widget),
             CanvasOwner::Offscreen { placeholder } => placeholder,
+            // A popup is not part of a widget surface, so it never belongs
+            // to a widget.
+            CanvasOwner::Popup { .. } => None,
             CanvasOwner::Detached => None,
         }
     }

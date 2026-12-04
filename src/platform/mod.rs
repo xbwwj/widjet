@@ -16,15 +16,15 @@
 //!   Windows or macOS backend would keep the same shape and upload the
 //!   snapshot through D3D11 / Metal, or extend `present` with an optional
 //!   texture handle.
-//! * Popups are requested through `PlatformHost::show_popup`; a Windows
-//!   backend would map it to a `TrackPopupMenu`, a macOS backend to an
-//!   `NSMenu`.
+//! * Popups are requested through `PlatformHost::show_popup`. The backend
+//!   only provides the surface, the pointer events, and the lifetime of a
+//!   popup; the script draws the pixels of a popup itself.
 //!
 //! See `docs/platform-backends.md` for the detailed sketch.
 //!
 //! A headless backend for tests lives in [`mock`].
 
-use std::{error::Error, fmt, sync::Arc, time::Duration};
+use std::{error::Error, fmt, time::Duration};
 
 use crate::{
     canvas::{Snapshot, WidgetId, WidgetSpec},
@@ -52,14 +52,20 @@ pub enum PlatformEvent {
     FrameReady {
         widget_id: WidgetId,
     },
-    /// A pointer event inside a native popup menu.
+    /// A pointer event inside a popup surface; the coordinates are local
+    /// to the popup.
     PopupPointer {
-        widget_id: WidgetId,
-        x: f32,
-        y: f32,
+        popup_id: PopupId,
+        kind: PointerKind,
+        x: f64,
+        y: f64,
         button: u32,
-        /// Whether the pointer button went down.
-        pressed: bool,
+        buttons: u32,
+    },
+    /// The backend closed the popup on its own (an outside click, or the
+    /// owner of the popup went away).
+    PopupClosed {
+        popup_id: PopupId,
     },
 }
 
@@ -84,28 +90,54 @@ impl fmt::Display for PlatformError {
 
 impl Error for PlatformError {}
 
-/// A native popup menu anchored to a widget.
-///
-/// The pixels are produced by the script thread: the script draws the menu
-/// into a canvas, so the backend only has to blit them.
-/// One clickable row of a popup menu.
-#[derive(Debug, Clone, Copy, rquickjs::JsLifetime)]
-pub struct PopupRow {
-    pub top: i32,
-    pub height: i32,
-}
+/// The id of a popup surface.
+pub type PopupId = u32;
 
-#[derive(Debug, Clone, rquickjs::JsLifetime)]
-pub struct PopupRequest {
-    /// Anchor position inside the widget surface.
+/// The first id used for popup surfaces; widget ids never reach it.
+pub const POPUP_ID_BASE: PopupId = 1_000_000;
+
+/// A popup surface anchored to a widget, positioned by the click offset.
+///
+/// A popup carries no pixels of its own: the script draws the popup into a
+/// canvas and presents it like the pixels of a widget. The backend only
+/// provides the surface, the pointer events, and the lifetime.
+#[derive(Debug, Clone, Copy, rquickjs::JsLifetime)]
+pub struct PopupSpec {
+    /// The offset of the click inside the widget surface.
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    /// The rendered menu contents, premultiplied RGBA8.
-    pub content: Arc<Snapshot>,
-    /// The clickable rows of the menu, in surface coordinates.
-    pub rows: Vec<PopupRow>,
+}
+
+/// Hands out the ids of the popup surfaces.
+///
+/// The ids start at POPUP_ID_BASE, so they never collide with the ids of the
+/// widget surfaces.
+#[derive(Debug, Clone, Copy)]
+pub struct PopupIdAllocator {
+    next: PopupId,
+}
+
+impl PopupIdAllocator {
+    pub const fn new() -> Self {
+        Self {
+            next: POPUP_ID_BASE,
+        }
+    }
+
+    /// The id of the next popup surface.
+    pub fn allocate(&mut self) -> PopupId {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+}
+
+impl Default for PopupIdAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A native operation requested by JavaScript.
@@ -116,7 +148,11 @@ pub struct PopupRequest {
 pub enum HostCommand {
     ShowPopup {
         widget_id: WidgetId,
-        request: PopupRequest,
+        popup_id: PopupId,
+        spec: PopupSpec,
+    },
+    ClosePopup {
+        popup_id: PopupId,
     },
 }
 
@@ -147,14 +183,18 @@ pub trait PlatformHost {
     fn request_frame_callback(&mut self, widget_id: WidgetId);
     fn reset_frame_callback(&mut self, widget_id: WidgetId);
 
-    /// Show a native popup menu anchored to a widget.
+    /// Show a popup surface anchored to a widget.
     ///
-    /// Backends that cannot provide a native popup may ignore the request;
-    /// the script thread then keeps the menu open in-script.
-    fn show_popup(&mut self, widget_id: WidgetId, request: &PopupRequest) -> Result<(), PlatformError>;
+    /// A backend that cannot provide a popup surface may ignore the request.
+    fn show_popup(
+        &mut self,
+        widget_id: WidgetId,
+        popup_id: PopupId,
+        spec: &PopupSpec,
+    ) -> Result<(), PlatformError>;
 
-    /// Close the popup owned by a widget, if any.
-    fn close_popup(&mut self, widget_id: WidgetId);
+    /// Close the popup with the given id.
+    fn close_popup(&mut self, popup_id: PopupId);
 }
 
 /// A native backend combines event delivery and surface hosting.

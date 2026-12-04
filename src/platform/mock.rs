@@ -12,7 +12,9 @@ use std::{
 
 use crate::{
     canvas::{Snapshot, WidgetId, WidgetSpec},
-    platform::{PlatformError, PlatformEvent, PlatformEventSource, PlatformHost, PopupRequest},
+    platform::{
+        PlatformError, PlatformEvent, PlatformEventSource, PlatformHost, PopupId, PopupSpec,
+    },
 };
 
 #[derive(Default)]
@@ -22,7 +24,13 @@ struct MockState {
     updated: Vec<(WidgetId, WidgetSpec)>,
     destroyed: Vec<WidgetId>,
     presented: Vec<(WidgetId, Snapshot)>,
-    popups: Vec<(WidgetId, PopupRequest)>,
+    popups: Vec<(WidgetId, PopupId, PopupSpec)>,
+    /// The popups the script thread closed.
+    closed_popups: Vec<PopupId>,
+    /// The widgets with a frame callback the compositor did not answer yet.
+    pending_frames: HashSet<WidgetId>,
+    /// The frame callbacks the script thread asked for, in order.
+    frame_requests: Vec<WidgetId>,
 }
 
 /// A platform backend that records what the script thread asks for.
@@ -97,8 +105,18 @@ impl MockHandle {
     }
 
     /// The popups the script thread requested.
-    pub fn popups(&self) -> Vec<(WidgetId, PopupRequest)> {
+    pub fn popups(&self) -> Vec<(WidgetId, PopupId, PopupSpec)> {
         self.state.lock().unwrap().popups.clone()
+    }
+
+    /// The popups the script thread closed.
+    pub fn closed_popups(&self) -> Vec<PopupId> {
+        self.state.lock().unwrap().closed_popups.clone()
+    }
+
+    /// The frame callbacks the script thread asked for, in order.
+    pub fn frame_requests(&self) -> Vec<WidgetId> {
+        self.state.lock().unwrap().frame_requests.clone()
     }
 }
 
@@ -112,13 +130,24 @@ impl PlatformEventSource for MockPlatform {
             let (guard, _) = self.signal.wait_timeout(state, wait).unwrap();
             state = guard;
         }
-        Ok(state.events.drain(..).collect())
+        let events: Vec<PlatformEvent> = state.events.drain(..).collect();
+        // The compositor answered the frame requests, so the surfaces wait
+        // for their next frame.
+        for event in &events {
+            if let PlatformEvent::FrameReady { widget_id } = event {
+                state.pending_frames.remove(widget_id);
+            }
+        }
+        Ok(events)
     }
 }
 
 impl PlatformHost for MockPlatform {
     fn create_widget(&mut self, widget_id: WidgetId, spec: &WidgetSpec) {
         self.state.lock().unwrap().created.push((widget_id, *spec));
+        // A compositor configures a surface after its first commit, so the
+        // script thread may ask for a frame callback right away.
+        self.configured.lock().unwrap().insert(widget_id);
     }
 
     fn update_widget(&mut self, widget_id: WidgetId, spec: &WidgetSpec) {
@@ -142,22 +171,39 @@ impl PlatformHost for MockPlatform {
         self.configured.lock().unwrap().contains(&widget_id)
     }
 
-    fn has_pending_frame_callback(&self, _widget_id: WidgetId) -> bool {
-        false
+    fn has_pending_frame_callback(&self, widget_id: WidgetId) -> bool {
+        self.state.lock().unwrap().pending_frames.contains(&widget_id)
     }
 
-    fn request_frame_callback(&mut self, _widget_id: WidgetId) {}
+    fn request_frame_callback(&mut self, widget_id: WidgetId) {
+        let mut state = self.state.lock().unwrap();
+        state.frame_requests.push(widget_id);
+        if !state.pending_frames.insert(widget_id) {
+            return;
+        }
+        // The compositor answers a frame request with a frame event.
+        state.events.push_back(PlatformEvent::FrameReady { widget_id });
+    }
 
-    fn reset_frame_callback(&mut self, _widget_id: WidgetId) {}
+    fn reset_frame_callback(&mut self, widget_id: WidgetId) {
+        self.state.lock().unwrap().pending_frames.remove(&widget_id);
+    }
 
     fn show_popup(
         &mut self,
         widget_id: WidgetId,
-        request: &PopupRequest,
+        popup_id: PopupId,
+        spec: &PopupSpec,
     ) -> Result<(), PlatformError> {
-        self.state.lock().unwrap().popups.push((widget_id, request.clone()));
+        self.state
+            .lock()
+            .unwrap()
+            .popups
+            .push((widget_id, popup_id, *spec));
         Ok(())
     }
 
-    fn close_popup(&mut self, _widget_id: WidgetId) {}
+    fn close_popup(&mut self, popup_id: PopupId) {
+        self.state.lock().unwrap().closed_popups.push(popup_id);
+    }
 }

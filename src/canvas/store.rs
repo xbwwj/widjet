@@ -2,6 +2,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use log::debug;
 
+use crate::platform::PopupId;
+
 use super::{
     CanvasCommand, CanvasId, CanvasOwner, ImageSource, Size, Snapshot, TextMetrics, WidgetId,
     target::{CanvasTarget, VelloCpuTarget},
@@ -173,6 +175,23 @@ impl CanvasStore {
                     })
                     .map(|entry| entry.id)
             })
+    }
+
+    /// The canvas of a popup surface.
+    ///
+    /// A popup has no widget, so it is found by its popup id.
+    pub fn find_for_popup(&self, popup: PopupId) -> Option<CanvasId> {
+        self.canvases
+            .values()
+            .find(|entry| entry.owner == CanvasOwner::Popup { popup })
+            .map(|entry| entry.id)
+    }
+
+    /// Whether the canvas holds pixels that were never presented.
+    pub fn is_dirty(&self, id: CanvasId) -> bool {
+        self.canvases
+            .get(&id)
+            .is_some_and(|entry| entry.dirty)
     }
 
     pub fn dirty_ids(&self) -> Vec<CanvasId> {

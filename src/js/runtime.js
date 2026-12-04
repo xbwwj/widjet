@@ -19,6 +19,11 @@
   /** @type {Map<number, WidgetCanvas>} */
   const widgets = new Map();
 
+  // Popups live in the same registry style: the host knows a popup by its
+  // id, and this map maps that id back to the JavaScript object.
+  /** @type {Map<number, PopupCanvas>} */
+  const popups = new Map();
+
   const NativeWidgetCanvas = WidgetCanvas;
 
   // Wrap the native constructor so the host can find a widget by id.
@@ -45,6 +50,21 @@
 
   globalThis.__widjet_forget_widget = (widgetId) => {
     widgets.delete(widgetId);
+  };
+
+  // Register a popup that the script has just opened.
+  globalThis.__widjet_register_popup = (popupId, popup) => {
+    popups.set(popupId, popup);
+  };
+
+  globalThis.__widjet_dispatch_popup = (popupId, type, params) => {
+    const popup = popups.get(popupId);
+    if (!popup) return false;
+    return popup.__dispatchEvent(type, params);
+  };
+
+  globalThis.__widjet_forget_popup = (popupId) => {
+    popups.delete(popupId);
   };
 
   // The global timeline lives in a Rust class; these two functions are thin

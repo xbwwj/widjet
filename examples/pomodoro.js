@@ -6,7 +6,8 @@
 //     on the screen,
 //   * a work round starts with the huge text and then shrinks into a small
 //     line that is docked to the top edge of the screen,
-//   * the right mouse button opens a native menu with the usual commands.
+//   * the right mouse button opens a menu with the usual commands, drawn
+//     by the script itself, so the row under the pointer can be marked.
 //
 // The surface is always exactly as large as the text it draws: it never
 // stretches over the screen, so it neither covers the windows underneath
@@ -81,6 +82,29 @@ const FONT_FAMILY = "Noto Sans CJK SC";
 
 /** How often the clock is checked. */
 const TICK_MS = 200;
+
+/** The size of the menu text. */
+const MENU_FONT_SIZE = 14;
+/** The height of one menu row. */
+const MENU_ROW_HEIGHT = 28;
+/** The empty space left and right of the menu text. */
+const MENU_PADDING = 12;
+/** The radius of the rounded menu corners. */
+const MENU_CORNER_RADIUS = 8;
+/** The inset of the hover bar, so it stays inside the rounded corners. */
+const MENU_HIGHLIGHT_INSET = 4;
+/** The background of the menu. */
+const MENU_BACKGROUND = "rgba(22, 22, 26, 0.95)";
+/** The color of the menu text. */
+const MENU_TEXT_COLOR = "#f5f5fa";
+/** The bar that marks the row under the pointer. */
+const MENU_HOVER_COLOR = "rgba(255, 255, 255, 0.12)";
+/**
+ * The background that appears under the pointer in the docked layout.
+ *
+ * It is only a hint, so it stays faint: the timer has to stay readable.
+ */
+const HOVER_BACKGROUND = "rgba(255, 255, 255, 0.14)";
 
 const PHASE_WORK = "work";
 const PHASE_BREAK = "break";
@@ -159,6 +183,12 @@ let measuredKey = "";
 let measuredSize = { width: 0, height: 0 };
 /** The text that is currently on screen, to avoid useless redraws. */
 let painted = "";
+/** Whether the pointer is over the widget. */
+let hovered = false;
+/** The menu that is currently open, so there is only ever one. */
+let menuPopup = null;
+/** The menu row under the pointer, -1 when there is none. */
+let menuHoverIndex = -1;
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -328,7 +358,9 @@ function draw() {
     painted = "";
   }
 
-  const key = `${big}|${time}|${label}|${paused}`;
+  // The hover state is part of the key: the background only shows up
+  // while the pointer is over the widget, so the key has to know about it.
+  const key = `${big}|${time}|${label}|${paused}|${hovered}`;
   if (key === painted) {
     return;
   }
@@ -339,6 +371,15 @@ function draw() {
   ctx.clearRect(0, 0, width, height);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
+
+  // The docked line is small and sits on the desktop, so a faint
+  // background marks it while the pointer is on it. The huge block needs
+  // no such hint, it is big enough to be noticed.
+  if (!big && hovered) {
+    ctx.fillStyle = HOVER_BACKGROUND;
+    ctx.fillRect(0, 0, width, height);
+  }
+
   ctx.fillStyle = "#ffffff";
 
   if (big) {
@@ -456,10 +497,156 @@ function tick() {
 // The menu
 // ---------------------------------------------------------------------------
 
+/** The rows of the menu, in the order they are shown. */
+function menuItems() {
+  return [paused ? "继续" : "暂停", "重置本轮", "重置所有", "退出"];
+}
+
+/** Do what the menu row asks for. */
+function runMenuAction(index) {
+  switch (index) {
+    case 0:
+      paused = !paused;
+      painted = "";
+      draw();
+      break;
+    case 1:
+      resetRound();
+      break;
+    case 2:
+      resetAll();
+      break;
+    case 3:
+      quit();
+      break;
+    default:
+      break;
+  }
+}
+
+/**
+ * Paint the menu on its own surface.
+ *
+ * The menu is drawn by the script itself, because the runtime cannot know
+ * which row the pointer is on: the hover bar is the whole point of
+ * drawing it here.
+ */
+function drawMenu(popup, pctx, items) {
+  // The popup may already be gone when a queued event arrives.
+  if (popup.closed) {
+    return;
+  }
+  const width = popup.width;
+  const height = popup.height;
+  pctx.clearRect(0, 0, width, height);
+
+  pctx.fillStyle = MENU_BACKGROUND;
+  pctx.beginPath();
+  pctx.roundRect(0, 0, width, height, MENU_CORNER_RADIUS);
+  pctx.fill();
+
+  // The bar under the pointer: it stays inside the rounded corners.
+  if (menuHoverIndex >= 0 && menuHoverIndex < items.length) {
+    const top = menuHoverIndex * MENU_ROW_HEIGHT;
+    pctx.fillStyle = MENU_HOVER_COLOR;
+    pctx.beginPath();
+    pctx.roundRect(
+      MENU_HIGHLIGHT_INSET,
+      top,
+      width - MENU_HIGHLIGHT_INSET * 2,
+      MENU_ROW_HEIGHT,
+      MENU_CORNER_RADIUS,
+    );
+    pctx.fill();
+  }
+
+  pctx.fillStyle = MENU_TEXT_COLOR;
+  pctx.font = `400 ${MENU_FONT_SIZE}px ${FONT_FAMILY}`;
+  pctx.textAlign = "center";
+  pctx.textBaseline = "middle";
+  for (let index = 0; index < items.length; index += 1) {
+    const centerY = index * MENU_ROW_HEIGHT + MENU_ROW_HEIGHT / 2;
+    pctx.fillText(items[index], width / 2, centerY);
+  }
+}
+
+/** The menu row that a vertical position belongs to, -1 when there is none. */
+function menuRowAt(y) {
+  const index = Math.floor(y / MENU_ROW_HEIGHT);
+  if (index < 0 || index >= menuItems().length) {
+    return -1;
+  }
+  return index;
+}
+
 /** Open the context menu at the pointer. */
 function openMenu(x, y) {
-  const items = [paused ? "继续" : "暂停", "重置本轮", "重置所有", "退出"];
-  canvas.showContextMenu(items, { x, y });
+  // There is only ever one menu: an old one is closed first.
+  if (menuPopup) {
+    menuPopup.close();
+    menuPopup = null;
+  }
+  menuHoverIndex = -1;
+
+  const items = menuItems();
+  // The menu is measured with the widget context: the same font stack
+  // gives the same width in both surfaces.
+  const font = `400 ${MENU_FONT_SIZE}px ${FONT_FAMILY}`;
+  let textWidth = 0;
+  for (const item of items) {
+    textWidth = Math.max(textWidth, measure(item, font));
+  }
+  const width = Math.ceil(textWidth + MENU_PADDING * 2);
+  const height = items.length * MENU_ROW_HEIGHT;
+
+  const popup = canvas.showPopup({ x, y, width, height });
+  menuPopup = popup;
+  const pctx = popup.getContext("2d");
+  if (!pctx) {
+    // Without a context there is nothing to paint on, so the menu is
+    // closed again instead of showing an empty box.
+    popup.close();
+    menuPopup = null;
+    return;
+  }
+
+  popup.addEventListener("pointermove", (event) => {
+    const index = menuRowAt(event.y);
+    if (index === menuHoverIndex) {
+      return;
+    }
+    menuHoverIndex = index;
+    drawMenu(popup, pctx, items);
+  });
+
+  popup.addEventListener("pointerleave", () => {
+    if (menuHoverIndex === -1) {
+      return;
+    }
+    menuHoverIndex = -1;
+    drawMenu(popup, pctx, items);
+  });
+
+  popup.addEventListener("click", (event) => {
+    const index = menuRowAt(event.y);
+    popup.close();
+    if (index < 0) {
+      return;
+    }
+    runMenuAction(index);
+  });
+
+  // The runtime closes the popup on its own when the widget moves or the
+  // pointer clicks somewhere else. The reference is dropped here, so the
+  // script never works on a popup that is already gone.
+  popup.addEventListener("close", () => {
+    if (menuPopup === popup) {
+      menuPopup = null;
+    }
+    menuHoverIndex = -1;
+  });
+
+  drawMenu(popup, pctx, items);
 }
 
 /** Restart the current phase. */
@@ -494,25 +681,25 @@ canvas.addEventListener("contextmenu", (event) => {
   openMenu(event.x, event.y);
 });
 
-canvas.addEventListener("menuaction", (event) => {
-  switch (event.detail) {
-    case 0:
-      paused = !paused;
-      painted = "";
-      draw();
-      break;
-    case 1:
-      resetRound();
-      break;
-    case 2:
-      resetAll();
-      break;
-    case 3:
-      quit();
-      break;
-    default:
-      break;
+// The docked line gets a faint background while the pointer is on it.
+// The state is kept here, so the drawing code stays a pure function of the
+// current state.
+canvas.addEventListener("pointerenter", () => {
+  if (hovered) {
+    return;
   }
+  hovered = true;
+  painted = "";
+  draw();
+});
+
+canvas.addEventListener("pointerleave", () => {
+  if (!hovered) {
+    return;
+  }
+  hovered = false;
+  painted = "";
+  draw();
 });
 
 // The compositor decides the size of the surface, so paint again when it

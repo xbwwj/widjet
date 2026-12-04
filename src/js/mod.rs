@@ -7,11 +7,13 @@ mod text_metrics;
 pub(crate) mod timers;
 mod timeline;
 mod timer_handle;
+mod popup_canvas;
 mod widget_canvas;
 mod widget_event;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -32,13 +34,99 @@ pub(crate) use timers::TimerRegistry;
 pub use timeline::WidgetTimeline;
 pub(crate) use timeline::GLOBAL_TIMELINE_ID;
 pub use timer_handle::TimerHandle;
+pub use popup_canvas::PopupCanvas;
 pub use widget_canvas::WidgetCanvas;
 pub use widget_event::WidgetEvent;
 
 use crate::{
     canvas::{CanvasStore, WidgetStore},
-    platform::HostCommand,
+    platform::{HostCommand, PopupId, POPUP_ID_BASE},
 };
+
+/// One registered event listener.
+///
+/// The listener list lives in Rust for every surface that dispatches
+/// events, so a widget and a popup behave exactly the same way.
+pub(crate) struct Listener<'js> {
+    pub(crate) kind: String,
+    pub(crate) callback: Value<'js>,
+    pub(crate) once: bool,
+}
+
+// SAFETY: the only JavaScript value is the listener callback, and its
+// lifetime is the context lifetime.
+unsafe impl<'js> JsLifetime<'js> for Listener<'js> {
+    type Changed<'to> = Listener<'to>;
+}
+
+impl<'js> Trace<'js> for Listener<'js> {
+    fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
+        tracer.mark(&self.callback);
+    }
+}
+
+/// Call a listener with the event object.
+pub(crate) fn call_listener<'js>(
+    callback: &Value<'js>,
+    event: &Class<'js, WidgetEvent>,
+) -> rquickjs::Result<()> {
+    if let Some(function) = callback.as_function() {
+        function.call::<_, ()>((event.clone(),))?;
+        return Ok(());
+    }
+    if let Some(object) = callback.as_object() {
+        let handler = object.get::<_, rquickjs::Function>("handleEvent")?;
+        handler.call::<_, ()>((event.clone(),))?;
+    }
+    Ok(())
+}
+
+/// Deliver an event to the `on<kind>` handler and to the listener list.
+///
+/// The kind is matched exactly, so every event name the host invents works
+/// without a table here.
+pub(crate) fn dispatch_event_to<'js>(
+    listeners: &RefCell<Vec<Listener<'js>>>,
+    handlers: &RefCell<HashMap<String, Value<'js>>>,
+    event: &Class<'js, WidgetEvent>,
+) -> bool {
+    let kind = event.borrow().kind.clone();
+
+    let handler = handlers.borrow().get(&kind).cloned();
+    if let Some(handler) = handler {
+        if let Err(error) = call_listener(&handler, event) {
+            error!("the {kind} handler failed: {error}");
+        }
+    }
+
+    // Collect the matching listeners first: a listener may add or remove
+    // listeners while it runs, and the borrow must not be held across the
+    // JavaScript call.
+    let pending: Vec<(Value<'js>, bool)> = {
+        let listeners = listeners.borrow();
+        listeners
+            .iter()
+            .filter(|listener| listener.kind == kind)
+            .map(|listener| (listener.callback.clone(), listener.once))
+            .collect()
+    };
+
+    for (callback, once) in pending {
+        if let Err(error) = call_listener(&callback, event) {
+            error!("the {kind} listener failed: {error}");
+        }
+        if once {
+            listeners
+                .borrow_mut()
+                .retain(|listener| !(listener.kind == kind && listener.callback == callback));
+        }
+        if event.borrow().immediate_propagation_stopped.get() {
+            break;
+        }
+    }
+
+    !event.borrow().default_prevented.get()
+}
 
 /// Values exposed to native JS classes. The shared stores contain only data;
 /// no platform host, native handle, or command queue is reachable from JS.
@@ -51,6 +139,9 @@ pub struct JsRuntimeData {
     pub exit: Rc<Cell<Option<i32>>>,
     /// Native operations requested by the script.
     pub commands: Rc<RefCell<Vec<HostCommand>>>,
+    /// The next popup id. The counter is shared by every surface of the
+    /// runtime, so a popup id is unique for the whole process.
+    pub next_popup_id: Rc<Cell<PopupId>>,
 }
 
 impl<'js> Trace<'js> for JsRuntimeData {
@@ -100,10 +191,12 @@ fn install_runtime<'js>(
         timers: timers.clone(),
         exit: exit.clone(),
         commands,
+        next_popup_id: Rc::new(Cell::new(POPUP_ID_BASE)),
     })
     .expect("failed to store JS runtime data");
     let global = ctx.globals();
     Class::<WidgetCanvas>::define(&global).expect("failed to define WidgetCanvas");
+    Class::<PopupCanvas>::define(&global).expect("failed to define PopupCanvas");
     Class::<WidgetTimeline>::define(&global).expect("failed to define WidgetTimeline");
     Class::<WidgetEvent>::define(&global).expect("failed to define WidgetEvent");
     Class::<TimerHandle>::define(&global).expect("failed to define TimerHandle");

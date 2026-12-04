@@ -6,46 +6,19 @@ use std::{
 
 use log::{debug, error, trace};
 use rquickjs::{Class, Ctx, Exception, JsLifetime, Object, Value, class::Trace, function::Opt};
-use vello_cpu::{kurbo::{Affine, Rect}, peniko::Color};
 
 use crate::{
     canvas::{
-        CanvasCommand, CanvasId, CanvasOwner, CanvasStore, Size, TextAlign, TextBaseline, WidgetId,
-        WidgetSpec, WidgetStore,
+        CanvasId, CanvasOwner, CanvasStore, Size, WidgetId, WidgetSpec, WidgetStore,
     },
-    platform::{HostCommand, PopupRequest, PopupRow},
+    platform::{HostCommand, PopupSpec},
 };
 
 use super::{
-    JsRuntimeData, context_2d::CanvasRenderingContext2D, offscreen_canvas::OffscreenCanvas,
+    JsRuntimeData, Listener, context_2d::CanvasRenderingContext2D,
+    dispatch_event_to, offscreen_canvas::OffscreenCanvas, popup_canvas::{PopupCanvas, register_popup},
     timeline::FrameCallback, widget_event::WidgetEvent,
 };
-
-/// The default font size of a context menu.
-const MENU_FONT_SIZE: f64 = 18.0;
-/// The horizontal padding around the menu labels.
-const MENU_PADDING: f64 = 14.0;
-/// The height of a menu row, relative to the font size.
-const MENU_LINE_HEIGHT: f64 = 1.9;
-
-/// One registered event listener.
-struct Listener<'js> {
-    kind: String,
-    callback: Value<'js>,
-    once: bool,
-}
-
-// SAFETY: the only JavaScript value is the listener callback, and its
-// lifetime is the context lifetime.
-unsafe impl<'js> JsLifetime<'js> for Listener<'js> {
-    type Changed<'to> = Listener<'to>;
-}
-
-impl<'js> Trace<'js> for Listener<'js> {
-    fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
-        tracer.mark(&self.callback);
-    }
-}
 
 /// JS facade for one widget surface.
 ///
@@ -144,22 +117,6 @@ impl<'js> WidgetCanvas<'js> {
         self.handlers.borrow().get(kind).cloned()
     }
 
-    /// Call a listener with the event object.
-    fn call_listener(
-        callback: &Value<'js>,
-        event: &Class<'js, WidgetEvent>,
-    ) -> rquickjs::Result<()> {
-        if let Some(function) = callback.as_function() {
-            function.call::<_, ()>((event.clone(),))?;
-            return Ok(());
-        }
-        if let Some(object) = callback.as_object() {
-            let handler = object.get::<_, rquickjs::Function>("handleEvent")?;
-            handler.call::<_, ()>((event.clone(),))?;
-        }
-        Ok(())
-    }
-
     /// Queue a frame callback and tell the host that this surface wants a
     /// frame.
     pub fn request_frame(&self, callback: Value<'js>) -> u32 {
@@ -215,40 +172,7 @@ impl<'js> WidgetCanvas<'js> {
     fn dispatch(&self, event: &Class<'js, WidgetEvent>) -> bool {
         let kind = event.borrow().kind.clone();
         trace!("widget {} dispatches a {kind} event", self.widget_id);
-
-        if let Some(handler) = self.handler(&kind) {
-            if let Err(error) = Self::call_listener(&handler, event) {
-                error!("the {kind} handler failed: {error}");
-            }
-        }
-
-        // Collect the matching listeners first: a listener may add or remove
-        // listeners while it runs, and the borrow must not be held across the
-        // JavaScript call.
-        let pending: Vec<(Value<'js>, bool)> = {
-            let listeners = self.listeners.borrow();
-            listeners
-                .iter()
-                .filter(|listener| listener.kind == kind)
-                .map(|listener| (listener.callback.clone(), listener.once))
-                .collect()
-        };
-
-        for (callback, once) in pending {
-            if let Err(error) = Self::call_listener(&callback, event) {
-                error!("the {kind} listener failed: {error}");
-            }
-            if once {
-                self.listeners
-                    .borrow_mut()
-                    .retain(|listener| !(listener.kind == kind && listener.callback == callback));
-            }
-            if event.borrow().immediate_propagation_stopped.get() {
-                break;
-            }
-        }
-
-        !event.borrow().default_prevented.get()
+        dispatch_event_to(&self.listeners, &self.handlers, event)
     }
 }
 
@@ -454,21 +378,23 @@ impl<'js> WidgetCanvas<'js> {
         self.widgets.borrow_mut().mark_removed(self.widget_id);
     }
 
-    /// Show a native context menu.
+    /// Open a popup next to this widget.
     ///
-    /// The labels are laid out and drawn by the runtime, and the result is
-    /// shown as a native popup, so the menu can extend beyond the widget
-    /// surface. The selection is delivered as a `menuaction` event whose
-    /// `detail` is the index of the chosen row.
-    fn show_context_menu(
+    /// The popup is a surface of its own, so it can be larger than the
+    /// widget and it outlives the pointer event that opened it. Everything
+    /// the user sees is drawn by the script: the runtime only provides the
+    /// surface and forwards the pointer events to it.
+    fn show_popup(
         &self,
         ctx: Ctx<'js>,
-        items: Vec<String>,
         options: Opt<Object<'js>>,
-    ) -> rquickjs::Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
+    ) -> rquickjs::Result<Class<'js, PopupCanvas<'js>>> {
+        let Some(options) = options.0 else {
+            return Err(Exception::throw_type(
+                &ctx,
+                "showPopup requires an options object",
+            ));
+        };
         let Some(data) = ctx.userdata::<JsRuntimeData>() else {
             return Err(Exception::throw_message(
                 &ctx,
@@ -476,109 +402,86 @@ impl<'js> WidgetCanvas<'js> {
             ));
         };
 
-        let read = |key: &str| -> Option<f64> {
-            options
-                .0
-                .as_ref()
-                .and_then(|options| options.get::<_, Option<f64>>(key).ok().flatten())
-        };
-        let read_text = |key: &str| -> Option<String> {
-            options
-                .0
-                .as_ref()
-                .and_then(|options| options.get::<_, Option<String>>(key).ok().flatten())
+        let read_number = |key: &str| -> rquickjs::Result<Option<f64>> {
+            options.get::<_, Option<f64>>(key)
         };
 
-        let font_size = read("fontSize").unwrap_or(MENU_FONT_SIZE) as f32;
-        let font_family = read_text("fontFamily").unwrap_or_else(|| "sans-serif".to_string());
-        let font_weight = read("fontWeight").unwrap_or(400.0) as f32;
-        let padding = read("padding").unwrap_or(MENU_PADDING);
-        let x = read("x").unwrap_or(0.0) as i32;
-        let y = read("y").unwrap_or(0.0) as i32;
+        let x = match read_number("x") {
+            Ok(Some(value)) => value.round() as i32,
+            Ok(None) => 0,
+            Err(_) => {
+                return Err(Exception::throw_type(&ctx, "showPopup `x` must be a number"));
+            }
+        };
+        let y = match read_number("y") {
+            Ok(Some(value)) => value.round() as i32,
+            Ok(None) => 0,
+            Err(_) => {
+                return Err(Exception::throw_type(&ctx, "showPopup `y` must be a number"));
+            }
+        };
 
-        // Measure the labels first, so the menu is exactly as wide as it needs
-        // to be.
-        let measure_id = self
-            .canvases
-            .borrow_mut()
-            .create(Size::new(1, 1), CanvasOwner::Detached);
-        let mut text_width: f64 = 0.0;
-        for item in &items {
-            let metrics = self.canvases.borrow_mut().measure_text(
-                measure_id,
-                item,
-                font_size,
-                &font_family,
-                font_weight,
-                None,
-            );
-            text_width = text_width.max(metrics.width);
-        }
-        self.canvases.borrow_mut().destroy(measure_id);
+        // The popup needs a real surface, so its size is mandatory.
+        let read_size = |key: &str| -> rquickjs::Result<u32> {
+            let value = match read_number(key) {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!("showPopup requires a positive `{key}`"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!("showPopup `{key}` must be a number"),
+                    ));
+                }
+            };
+            if !value.is_finite() || value <= 0.0 || value >= f64::from(u32::MAX) {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    &format!("showPopup `{key}` must be a positive number"),
+                ));
+            }
+            Ok(value as u32)
+        };
+        let width = read_size("width")?;
+        let height = read_size("height")?;
 
-        let item_height = (f64::from(font_size) * MENU_LINE_HEIGHT).ceil() as u32;
-        let menu_width = (text_width + padding * 2.0).ceil().max(1.0) as u32;
-        let menu_height = item_height * items.len() as u32;
-
-        // Draw the menu into a scratch canvas.
-        let canvas_id = self.canvases.borrow_mut().create(
-            Size::new(menu_width, menu_height),
-            CanvasOwner::Detached,
+        let popup_id = {
+            let counter = data.next_popup_id.get();
+            data.next_popup_id.set(counter.wrapping_add(1));
+            counter
+        };
+        debug!(
+            "widget {} opened popup {popup_id} at {x},{y} ({width}x{height})",
+            self.widget_id
         );
-        self.canvases.borrow_mut().execute(
-            canvas_id,
-            CanvasCommand::FillRect {
-                rect: Rect::new(0.0, 0.0, f64::from(menu_width), f64::from(menu_height)),
-                style: Color::from_rgba8(22, 22, 26, 242),
-                transform: Affine::IDENTITY,
-            },
-        );
-        for (index, item) in items.iter().enumerate() {
-            let baseline = f64::from(index as u32 * item_height) + f64::from(item_height) / 2.0;
-            self.canvases.borrow_mut().execute(
-                canvas_id,
-                CanvasCommand::FillText {
-                    text: item.clone(),
-                    x: padding,
-                    y: baseline,
-                    max_width: None,
-                    font_size,
-                    font_family: font_family.clone(),
-                    font_weight,
-                    text_align: TextAlign::Start,
-                    text_baseline: TextBaseline::Middle,
-                    style: Color::from_rgba8(245, 245, 250, 255),
-                    transform: Affine::IDENTITY,
-                },
-            );
-        }
-        let snapshot = self.canvases.borrow_mut().snapshot(canvas_id);
-        self.canvases.borrow_mut().destroy(canvas_id);
-        let Some(content) = snapshot else {
-            return Ok(());
-        };
 
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(index, _)| PopupRow {
-                top: index as i32 * item_height as i32,
-                height: item_height as i32,
-            })
-            .collect();
+        let popup = Class::instance(
+            ctx.clone(),
+            PopupCanvas::<'js>::new(
+                popup_id,
+                self.widget_id,
+                width,
+                height,
+                self.canvases.clone(),
+                data.commands.clone(),
+            ),
+        )?;
+
+        // The host cannot hold a `'js` handle across a `Context::with`
+        // call, so the registry of live popups lives in JavaScript.
+        register_popup(&ctx, popup_id, popup.clone());
 
         data.commands.borrow_mut().push(HostCommand::ShowPopup {
             widget_id: self.widget_id,
-            request: PopupRequest {
-                x,
-                y,
-                width: menu_width,
-                height: menu_height,
-                content,
-                rows,
-            },
+            popup_id,
+            spec: PopupSpec { x, y, width, height },
         });
-        Ok(())
+
+        Ok(popup)
     }
 
     // -----------------------------------------------------------------------
@@ -741,6 +644,26 @@ impl<'js> WidgetCanvas<'js> {
     #[qjs(set, rename = "onpointerleave")]
     fn set_onpointerleave(&self, value: Option<Value<'js>>) {
         self.set_handler("pointerleave", value);
+    }
+
+    #[qjs(get, rename = "onpointerover")]
+    fn get_onpointerover(&self) -> Option<Value<'js>> {
+        self.handler("pointerover")
+    }
+
+    #[qjs(set, rename = "onpointerover")]
+    fn set_onpointerover(&self, value: Option<Value<'js>>) {
+        self.set_handler("pointerover", value);
+    }
+
+    #[qjs(get, rename = "onpointerout")]
+    fn get_onpointerout(&self) -> Option<Value<'js>> {
+        self.handler("pointerout")
+    }
+
+    #[qjs(set, rename = "onpointerout")]
+    fn set_onpointerout(&self, value: Option<Value<'js>>) {
+        self.set_handler("pointerout", value);
     }
 
     #[qjs(get, rename = "onpointermove")]
