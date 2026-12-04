@@ -2,11 +2,15 @@
 
 // A pomodoro timer for a Wayland desktop.
 //
-//   * the break shows a huge topic with a small clock below it, filling
-//     the screen,
+//   * the break shows a huge topic with a small clock below it, centered
+//     on the screen,
 //   * a work round starts with the huge text and then shrinks into a small
 //     line that is docked to the top edge of the screen,
 //   * the right mouse button opens a native menu with the usual commands.
+//
+// The surface is always exactly as large as the text it draws: it never
+// stretches over the screen, so it neither covers the windows underneath
+// nor takes the clicks that belong to them.
 //
 // Every number below is a constant, so the timings, sizes and positions can
 // be tweaked without touching the logic.
@@ -44,7 +48,12 @@ const BIG_TOPIC_SIZE = 260;
 const BIG_TIME_SIZE = 40;
 /** The gap between the huge topic and the time below it. */
 const BIG_STACK_GAP = 20;
-/** A vertical nudge of the big block, a positive value moves it down. */
+/**
+ * A vertical nudge of the big block, a positive value moves it down.
+ *
+ * The block has no screen to move around in any more, so the nudge is
+ * paid for with surface height: it is empty space inside the surface.
+ */
 const BIG_BLOCK_OFFSET_Y = 0;
 
 /** The size of the topic on the first docked line, the bigger one. */
@@ -53,8 +62,17 @@ const SMALL_TOPIC_SIZE = 28;
 const SMALL_TIME_SIZE = 18;
 /** The gap between the two docked lines. */
 const SMALL_STACK_GAP = 4;
-/** The height of the docked block. */
-const SMALL_HEIGHT = 60;
+
+/** The empty space around the text, so no glyph is ever clipped. */
+const CONTENT_PADDING_X = 24;
+const CONTENT_PADDING_Y = 12;
+
+/** The mark that follows the clock while the timer is paused. */
+const PAUSE_MARK = "⏸";
+/** The gap between the clock and the pause mark. */
+const PAUSE_MARK_GAP = 12;
+/** The label below the huge clock while the timer is paused. */
+const PAUSED_LABEL = "已暂停";
 
 /** The label that is shown when no argument was given. */
 const DEFAULT_LABEL = "番茄钟";
@@ -133,6 +151,12 @@ let quitTimer = 0;
 let bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
 /** The layout that is currently on screen. */
 let layoutBig = true;
+/** The surface size that was asked for, to avoid asking for it twice. */
+let appliedWidth = 0;
+let appliedHeight = 0;
+/** The cached block measurement, so the text is not measured every tick. */
+let measuredKey = "";
+let measuredSize = { width: 0, height: 0 };
 /** The text that is currently on screen, to avoid useless redraws. */
 let painted = "";
 
@@ -153,34 +177,115 @@ function wantsBigLayout() {
   return Date.now() < bigTextUntil;
 }
 
+/** The font of the topic line in the given layout. */
+function topicFont(big) {
+  return big
+    ? `900 ${BIG_TOPIC_SIZE}px ${FONT_FAMILY}`
+    : `700 ${SMALL_TOPIC_SIZE}px ${FONT_FAMILY}`;
+}
+
+/** The font of the clock line in the given layout. */
+function timeFont(big) {
+  return big
+    ? `700 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`
+    : `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
+}
+
+/** The width of a text in the given font. */
+function measure(text, font) {
+  ctx.font = font;
+  return ctx.measureText(text).width;
+}
+
+/**
+ * The width of the widest clock in the given font.
+ *
+ * The clock is measured as four of the widest digit and a colon, so the
+ * surface keeps one size while the digits change and never resizes on a
+ * tick.
+ */
+function clockWidth(font) {
+  ctx.font = font;
+  let digit = 0;
+  for (const character of "0123456789") {
+    digit = Math.max(digit, ctx.measureText(character).width);
+  }
+  return digit * 4 + ctx.measureText(":").width;
+}
+
+/**
+ * The size the surface needs for the given layout.
+ *
+ * Only the text that is really drawn is paid for: the topic, the clock
+ * and, while the timer is paused, the pause mark.
+ */
+function measureBlock(big, label) {
+  const clock = clockWidth(timeFont(big));
+  let contentWidth = Math.max(measure(label, topicFont(big)), clock);
+  let contentHeight;
+  let extraHeight = 0;
+
+  if (big) {
+    contentHeight = BIG_TOPIC_SIZE + BIG_STACK_GAP + BIG_TIME_SIZE;
+    if (paused) {
+      contentWidth = Math.max(
+        contentWidth,
+        measure(PAUSED_LABEL, timeFont(true)),
+      );
+      contentHeight += BIG_STACK_GAP + BIG_TIME_SIZE;
+    }
+    extraHeight = Math.abs(BIG_BLOCK_OFFSET_Y);
+  } else {
+    contentHeight = SMALL_TOPIC_SIZE + SMALL_STACK_GAP + SMALL_TIME_SIZE;
+    if (paused) {
+      contentWidth = Math.max(
+        contentWidth,
+        clock + PAUSE_MARK_GAP + measure(PAUSE_MARK, timeFont(false)),
+      );
+    }
+  }
+
+  return {
+    width: Math.max(1, Math.ceil(contentWidth + CONTENT_PADDING_X * 2)),
+    height: Math.max(
+      1,
+      Math.ceil(contentHeight + CONTENT_PADDING_Y * 2 + extraHeight),
+    ),
+  };
+}
+
+/** The size of the block, measured once per label and pause state. */
+function blockSize(big, label) {
+  const key = `${big}|${label}|${paused}`;
+  if (key !== measuredKey) {
+    measuredKey = key;
+    measuredSize = measureBlock(big, label);
+  }
+  return measuredSize;
+}
+
 /**
  * Apply the layout to the surface.
  *
- * The huge layout stretches over the whole screen: the surface is anchored to
- * every edge and the compositor gives it the size of the screen.
+ * The surface is never stretched: both dimensions are always given, so the
+ * layer shell keeps it at the size of the text. Without a horizontal anchor
+ * the compositor centers it; the docked line is anchored to the top edge,
+ * which still centers it horizontally.
  */
-function applyLayout(big) {
-  if (big) {
-    canvas.anchor =
-      WidgetAnchor.TOP |
-      WidgetAnchor.BOTTOM |
-      WidgetAnchor.LEFT |
-      WidgetAnchor.RIGHT;
-    canvas.marginTop = 0;
-    canvas.marginBottom = 0;
-    canvas.marginLeft = 0;
-    canvas.marginRight = 0;
-    canvas.width = 0;
-    canvas.height = 0;
-  } else {
-    // The docked block spans the whole width of the screen, so the two
-    // centered lines sit in the middle of the top edge.
-    canvas.anchor = WidgetAnchor.TOP | WidgetAnchor.LEFT | WidgetAnchor.RIGHT;
-    canvas.marginTop = 0;
-    canvas.marginLeft = 0;
-    canvas.marginRight = 0;
-    canvas.width = 0;
-    canvas.height = SMALL_HEIGHT;
+function applyLayout(big, width, height) {
+  layoutBig = big;
+  canvas.anchor = big ? 0 : WidgetAnchor.TOP;
+  canvas.marginTop = 0;
+  canvas.marginBottom = 0;
+  canvas.marginLeft = 0;
+  canvas.marginRight = 0;
+  if (width !== appliedWidth) {
+    canvas.width = width;
+    appliedWidth = width;
+  }
+  if (height !== appliedHeight) {
+    canvas.height = height;
+    appliedHeight = height;
   }
 }
 
@@ -212,14 +317,18 @@ function draw() {
     : phase === PHASE_BREAK
       ? "休息"
       : currentLabel();
-  const key = `${big}|${time}|${label}|${paused}`;
-
   // Change the surface before painting: resizing clears the canvas.
-  if (big !== layoutBig) {
-    layoutBig = big;
-    applyLayout(big);
+  const size = blockSize(big, label);
+  if (
+    big !== layoutBig ||
+    size.width !== appliedWidth ||
+    size.height !== appliedHeight
+  ) {
+    applyLayout(big, size.width, size.height);
     painted = "";
   }
+
+  const key = `${big}|${time}|${label}|${paused}`;
   if (key === painted) {
     return;
   }
@@ -228,53 +337,57 @@ function draw() {
   const width = canvas.width;
   const height = canvas.height;
   ctx.clearRect(0, 0, width, height);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ffffff";
 
   if (big) {
     // The topic is huge and sits above the clock, the clock is the small
-    // line below it.
-    const topicY =
-      height / 2 + BIG_BLOCK_OFFSET_Y - (BIG_STACK_GAP + BIG_TIME_SIZE) / 2;
+    // line below it. The block starts right below the top padding.
+    const top = CONTENT_PADDING_Y + Math.max(0, BIG_BLOCK_OFFSET_Y);
+    const topicY = top + BIG_TOPIC_SIZE / 2;
     const timeY =
       topicY + BIG_TOPIC_SIZE / 2 + BIG_STACK_GAP + BIG_TIME_SIZE / 2;
 
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = "#ffffff";
-    ctx.font = `900 ${BIG_TOPIC_SIZE}px ${FONT_FAMILY}`;
+    ctx.font = topicFont(true);
     ctx.fillText(label, width / 2, topicY);
 
-    ctx.font = `700 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`;
+    ctx.font = timeFont(true);
     ctx.fillText(time, width / 2, timeY);
 
     if (paused) {
       ctx.fillStyle = "#ff5f6d";
-      ctx.font = `700 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`;
-      ctx.fillText("已暂停", width / 2, timeY + BIG_TIME_SIZE + BIG_STACK_GAP);
+      ctx.fillText(
+        PAUSED_LABEL,
+        width / 2,
+        timeY + BIG_TIME_SIZE + BIG_STACK_GAP,
+      );
     }
     return;
   }
 
   // The docked block: two centered lines at the top edge of the screen.
   // The topic is on the first line, the clock below it.
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "#ffffff";
-  ctx.font = `700 ${SMALL_TOPIC_SIZE}px ${FONT_FAMILY}`;
-  const topicY = SMALL_TOPIC_SIZE / 2 + 4;
-  ctx.fillText(label, width / 2, topicY);
-
+  const topicY = CONTENT_PADDING_Y + SMALL_TOPIC_SIZE / 2;
   const timeY =
     topicY + SMALL_TOPIC_SIZE / 2 + SMALL_STACK_GAP + SMALL_TIME_SIZE / 2;
 
-  ctx.font = `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
+  ctx.font = topicFont(false);
+  ctx.fillText(label, width / 2, topicY);
+
+  ctx.font = timeFont(false);
   if (paused) {
     // Keep the clock and the pause mark centered as a whole.
     const timeWidth = ctx.measureText(time).width;
-    const pauseWidth = ctx.measureText("⏸").width;
-    const groupWidth = timeWidth + 12 + pauseWidth;
+    const pauseWidth = ctx.measureText(PAUSE_MARK).width;
+    const groupWidth = timeWidth + PAUSE_MARK_GAP + pauseWidth;
     ctx.fillText(time, width / 2 - groupWidth / 2 + timeWidth / 2, timeY);
     ctx.fillStyle = "#ff5f6d";
-    ctx.fillText("⏸", width / 2 + groupWidth / 2 - pauseWidth / 2, timeY);
+    ctx.fillText(
+      PAUSE_MARK,
+      width / 2 + groupWidth / 2 - pauseWidth / 2,
+      timeY,
+    );
   } else {
     ctx.fillText(time, width / 2, timeY);
   }
@@ -320,8 +433,6 @@ function nextPhase() {
     remaining = tasks[round].work * 60;
   }
   bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
-  layoutBig = true;
-  applyLayout(true);
   painted = "";
 }
 
@@ -356,8 +467,6 @@ function resetRound() {
   const task = tasks[round % tasks.length];
   remaining = (phase === PHASE_WORK ? task.work : task.rest) * 60;
   bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
-  layoutBig = true;
-  applyLayout(true);
   painted = "";
   draw();
 }
@@ -371,8 +480,6 @@ function resetAll() {
   clearTimeout(quitTimer);
   remaining = tasks[0].work * 60;
   bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
-  layoutBig = true;
-  applyLayout(true);
   painted = "";
   draw();
 }
@@ -419,6 +526,5 @@ canvas.addEventListener("resize", () => {
 // Start
 // ---------------------------------------------------------------------------
 
-applyLayout(true);
 draw();
 setInterval(tick, TICK_MS);

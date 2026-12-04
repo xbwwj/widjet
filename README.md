@@ -52,8 +52,10 @@ The full type definitions are in [`widjet.d.ts`](widjet.d.ts).
   and one with a moving shape.
 * [`examples/game.js`](examples/game.js) - a small bullet hell game.
 * [`examples/pomodoro.js`](examples/pomodoro.js) - a pomodoro timer: the
-  break fills the screen, a work round shrinks into a docked line. The
-  right mouse button opens a native menu.
+  break shows a huge block in the middle of the screen, a work round shrinks
+  into a docked line. The surface is only as large as the text it draws, so
+  it never covers the rest of the screen. The right mouse button opens a
+  native menu.
 
 ## Documentation
 
