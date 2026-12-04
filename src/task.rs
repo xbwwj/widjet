@@ -60,9 +60,6 @@ pub enum Message {
     Close {
         widget_id: WidgetId,
     },
-    AnimationFrame {
-        widget_id: WidgetId,
-    },
     Timer,
 }
 
@@ -72,7 +69,6 @@ pub struct MessageQueue {
     rendering: VecDeque<Message>,
     timer: VecDeque<Message>,
     timer_queued: bool,
-    next_source: usize,
 }
 
 impl MessageQueue {
@@ -91,25 +87,21 @@ impl MessageQueue {
         }
     }
 
-    /// Select one task using round-robin task-source selection. The HTML
-    /// model does not define one global priority among task sources; round-robin
-    /// avoids starving timers or rendering when input is continuously queued.
+    /// Select one task by task-source priority.
+    ///
+    /// The HTML model leaves the order of the task sources to the
+    /// implementation, but every browser serves user interaction before
+    /// everything else. Rendering comes next so a frame is never delayed by
+    /// a timer, and timers are served last.
     pub fn pop(&mut self) -> Option<Message> {
-        for offset in 0..3 {
-            let source = (self.next_source + offset) % 3;
-            let task = match source {
-                0 => self.user_interaction.pop_front(),
-                1 => self.rendering.pop_front(),
-                _ => self.timer.pop_front(),
-            };
-            let Some(task) = task else {
-                continue;
-            };
-
-            self.next_source = (source + 1) % 3;
-            if matches!(task, Message::Timer) {
-                self.timer_queued = false;
-            }
+        if let Some(task) = self.user_interaction.pop_front() {
+            return Some(task);
+        }
+        if let Some(task) = self.rendering.pop_front() {
+            return Some(task);
+        }
+        if let Some(task) = self.timer.pop_front() {
+            self.timer_queued = false;
             return Some(task);
         }
         None
@@ -126,8 +118,7 @@ impl MessageQueue {
             match task {
                 Message::Pointer { widget_id: id, .. }
                 | Message::Configure { widget_id: id, .. }
-                | Message::Close { widget_id: id }
-                | Message::AnimationFrame { widget_id: id } => *id == widget_id,
+                | Message::Close { widget_id: id } => *id == widget_id,
                 Message::Timer => false,
             }
         }

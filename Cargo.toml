@@ -3,6 +3,14 @@ name = "widjet"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "widjet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "widjet"
+path = "src/main.rs"
+
 [dependencies]
 calloop = "0.14"
 calloop-wayland-source = "0.4"
@@ -16,5 +24,5 @@ tempfile = "3"
 thiserror = "2.0.21"
 vello_cpu = { version = "0.3.0", features = ["text"] }
 wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
-

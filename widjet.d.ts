@@ -15,6 +15,7 @@ declare class WidgetCanvas {
   onclick: ((event: WidgetEvent) => void) | null;
   oncontextmenu: ((event: WidgetEvent) => void) | null;
   onresize: ((event: WidgetEvent) => void) | null;
+  onmenuaction: ((event: WidgetEvent) => void) | null;
   onpointerenter: ((event: WidgetEvent) => void) | null;
   onpointerleave: ((event: WidgetEvent) => void) | null;
   onpointermove: ((event: WidgetEvent) => void) | null;
@@ -38,6 +39,27 @@ declare class WidgetCanvas {
 
   getContext(contextType: "2d"): CanvasRenderingContext2D | null;
   transferControlToOffscreen(): OffscreenCanvas;
+
+  /**
+   * Show a native menu for this widget.
+   *
+   * The labels are laid out and drawn by the runtime, and the menu is shown
+   * as a native surface of its own, so it can be larger than the widget.
+   * The selection is delivered as a "menuaction" event whose detail is the
+   * index of the chosen row.
+   */
+  showContextMenu(
+    items: string[],
+    options?: {
+      x?: number;
+      y?: number;
+      fontSize?: number;
+      fontFamily?: string;
+      fontWeight?: number;
+      padding?: number;
+    },
+  ): void;
+
   destroy(): void;
 }
 
@@ -45,10 +67,11 @@ declare class WidgetEvent {
   constructor(type: string, init?: Partial<WidgetEventInit>);
 
   readonly type: string;
-  readonly target: WidgetCanvas | null;
-  readonly currentTarget: WidgetCanvas | null;
   readonly defaultPrevented: boolean;
   readonly timeStamp: number;
+
+  /** Extra information, such as the index of the selected menu row. */
+  readonly detail: number;
 
   /** Surface-local pointer coordinates. */
   readonly x: number;
@@ -78,6 +101,7 @@ interface WidgetEventInit {
   width: number;
   height: number;
   timeStamp: number;
+  detail: number;
 }
 
 /** Timer-driven compatibility timeline; prefer canvas.requestAnimationFrame. */
@@ -86,22 +110,49 @@ declare function requestAnimationFrame(
 ): number;
 declare function cancelAnimationFrame(handle: number): void;
 
+/**
+ * The handle of a pending timer.
+ *
+ * An unreferenced timer still fires, but it does not keep the event loop
+ * alive: the process may exit while it is pending.
+ */
+declare class TimerHandle {
+  readonly id: number;
+  /** Keep the event loop alive while this timer is pending. */
+  ref(): boolean;
+  /** Detach this timer from the event loop lifetime. */
+  unref(): boolean;
+  /** Cancel the timer. */
+  clear(): boolean;
+}
+
 declare function setTimeout(
   handler: (...args: unknown[]) => void,
   timeout?: number,
   ...args: unknown[]
-): number;
+): TimerHandle;
 declare function setInterval(
   handler: (...args: unknown[]) => void,
   timeout?: number,
   ...args: unknown[]
-): number;
-declare function clearTimeout(handle?: number): void;
-declare function clearInterval(handle?: number): void;
+): TimerHandle;
+declare function clearTimeout(handle?: TimerHandle | number): void;
+declare function clearInterval(handle?: TimerHandle | number): void;
 declare function queueMicrotask(callback: () => void): void;
 
 declare var performance: {
   now(): number;
+};
+
+/** The command line and the process lifetime. */
+declare var process: {
+  /** The script path followed by the arguments. */
+  readonly argv: string[];
+  /** The arguments that were passed to the script. */
+  readonly args: string[];
+  readonly pid: number;
+  /** Stop the event loop and exit with the given code. */
+  exit(code?: number): void;
 };
 
 declare class OffscreenCanvas {
@@ -257,4 +308,3 @@ declare var console: {
   warn(...data: unknown[]): void;
   error(...data: unknown[]): void;
 };
-

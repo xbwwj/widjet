@@ -7,6 +7,11 @@ pub struct TimerEntry {
     pub callback: Persistent<Function<'static>>,
     pub due_ms: f64,
     pub interval_ms: Option<f64>,
+    /// Whether this timer keeps the event loop alive.
+    ///
+    /// This is the Node.js `ref` / `unref` distinction: an unreferenced
+    /// timer still fires, but it does not keep the process running.
+    pub referenced: bool,
 }
 
 impl Clone for TimerEntry {
@@ -16,6 +21,7 @@ impl Clone for TimerEntry {
             callback: self.callback.clone(),
             due_ms: self.due_ms,
             interval_ms: self.interval_ms,
+            referenced: self.referenced,
         }
     }
 }
@@ -66,14 +72,37 @@ impl TimerRegistry {
             callback,
             due_ms,
             interval_ms: repeat.then_some(delay_ms),
+            referenced: true,
         });
         id
+    }
+
+    /// Drop every pending timer.
+    ///
+    /// The script thread calls this before the context is freed: a persistent
+    /// JavaScript value must not outlive its runtime.
+    pub fn clear_all(&mut self) {
+        self.timers.clear();
     }
 
     pub fn clear(&mut self, id: u32) -> bool {
         let before = self.timers.len();
         self.timers.retain(|timer| timer.id != id);
         self.timers.len() != before
+    }
+
+    /// Attach or detach a timer from the event loop lifetime.
+    pub fn set_referenced(&mut self, id: u32, referenced: bool) -> bool {
+        let Some(timer) = self.timers.iter_mut().find(|timer| timer.id == id) else {
+            return false;
+        };
+        timer.referenced = referenced;
+        true
+    }
+
+    /// Whether a referenced timer is still pending.
+    pub fn has_referenced_timer(&self) -> bool {
+        self.timers.iter().any(|timer| timer.referenced)
     }
 
     pub fn next_deadline_ms(&self) -> Option<f64> {

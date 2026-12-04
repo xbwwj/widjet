@@ -1,2 +1,61 @@
 # Widjet
 
+A lightweight widget runtime for Wayland. A script creates a canvas, and the
+runtime shows it as a desktop layer that draws itself and reacts to the
+pointer.
+
+```sh
+cargo run --release -- examples/hello.js
+cargo run --release -- examples/pomodoro.js title
+```
+
+## The model
+
+* A script runs in a single QuickJS runtime with its own event loop. The
+  loop follows the browser model: one task per iteration, a microtask
+  checkpoint after every task, and a rendering step that runs the animation
+  frame callbacks before the canvases are presented.
+* The scheduling truth lives in the host. `WidgetState` records whether a
+  surface waits for a frame, so the loop never has to ask JavaScript what
+  the script wants.
+* A script without a widget is a normal state. The loop stays alive while
+  something references it: a live widget, or a timer that has not been
+  `unref()`ed.
+
+## The API
+
+```js
+const canvas = new WidgetCanvas();
+canvas.anchor = WidgetAnchor.TOP;
+canvas.width = 460;
+canvas.height = 44;
+
+const ctx = canvas.getContext("2d");
+ctx.font = "900 26px sans-serif";
+ctx.fillStyle = "#ffffff";
+ctx.fillText("hello", 0, 20);
+
+canvas.addEventListener("pointerdown", (event) => {
+  console.log(`clicked at ${event.x}, ${event.y}`);
+});
+
+canvas.requestAnimationFrame(function frame(timestamp) {
+  canvas.requestAnimationFrame(frame);
+});
+```
+
+The full type definitions are in [`widjet.d.ts`](widjet.d.ts).
+
+## Examples
+
+* [`examples/hello.js`](examples/hello.js) - two layers, one with a label
+  and one with a moving shape.
+* [`examples/game.js`](examples/game.js) - a small bullet hell game.
+* [`examples/pomodoro.js`](examples/pomodoro.js) - a pomodoro timer: the
+  break fills the screen, a work round shrinks into a docked line. The
+  right mouse button opens a native menu.
+
+## Documentation
+
+* [Platform backends](docs/platform-backends.md) - what a Windows or macOS
+  backend would have to provide.

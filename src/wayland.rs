@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     os::fd::AsFd,
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,13 +24,16 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::{
     canvas::{Snapshot, WidgetId, WidgetSpec},
-    platform::{PlatformError, PlatformEvent, PlatformEventSource, PlatformHost},
+    platform::{PlatformError, PlatformEvent, PlatformEventSource, PlatformHost, PopupRequest},
     task::PointerKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+
+/// The first widget id used for menu surfaces.
+const MENU_ID_BASE: WidgetId = 1_000_000;
 
 const ANCHOR_TOP: u32 = 0x1;
 const ANCHOR_BOTTOM: u32 = 0x2;
@@ -80,6 +84,14 @@ pub struct WaylandState {
     pointer_x: f64,
     pointer_y: f64,
     events: VecDeque<PlatformEvent>,
+    /// The open menu surfaces: menu id -> the widget that opened it.
+    menus: HashMap<WidgetId, WidgetId>,
+    /// The pixels of the open menu surfaces.
+    menu_content: HashMap<WidgetId, Arc<Snapshot>>,
+    /// The id of the next menu surface.
+    next_menu_id: WidgetId,
+    /// The widget whose menu currently owns the pointer.
+    pointer_in_popup: Option<WidgetId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +105,10 @@ struct WlWindow {
     width: u32,
     height: u32,
     anchor: u32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
     configured: bool,
     has_buffer: bool,
     frame_callback: Option<wl_callback::WlCallback>,
@@ -248,7 +264,109 @@ impl WaylandState {
             pointer_x: 0.0,
             pointer_y: 0.0,
             events: VecDeque::new(),
+            menus: HashMap::new(),
+            menu_content: HashMap::new(),
+            next_menu_id: MENU_ID_BASE,
+            pointer_in_popup: None,
         }
+    }
+
+    /// Show a native menu for a widget.
+    ///
+    /// The menu is a layer surface of its own, so it can be larger than the
+    /// widget it belongs to. It is anchored like the widget and offset by the
+    /// position of the click.
+    ///
+    /// The pixels come from the script: the script draws the menu into a
+    /// canvas and the backend only has to blit it.
+    pub fn show_popup(
+        &mut self,
+        widget_id: WidgetId,
+        request: &PopupRequest,
+    ) -> Result<(), PlatformError> {
+        self.close_menu();
+
+        let Some(parent) = self.windows.get(&widget_id) else {
+            return Err(PlatformError::new("the widget has no surface"));
+        };
+
+        let mut spec = WidgetSpec {
+            width: request.width,
+            height: request.height,
+            anchor: parent.anchor,
+            exclusive_zone: 0,
+            margin_top: parent.margin_top,
+            margin_right: parent.margin_right,
+            margin_bottom: parent.margin_bottom,
+            margin_left: parent.margin_left,
+        };
+
+        // Offset the menu by the click position on the anchored edges.
+        if spec.anchor & ANCHOR_LEFT != 0 {
+            spec.margin_left += request.x;
+        }
+        if spec.anchor & ANCHOR_RIGHT != 0 {
+            spec.margin_right -= request.x;
+        }
+        if spec.anchor & ANCHOR_TOP != 0 {
+            spec.margin_top += request.y;
+        }
+        if spec.anchor & ANCHOR_BOTTOM != 0 {
+            spec.margin_bottom -= request.y;
+        }
+
+        let menu_id = self.next_menu_id;
+        self.next_menu_id += 1;
+
+        self.create_widget(menu_id, &spec);
+        self.menus.insert(menu_id, widget_id);
+        self.menu_content.insert(menu_id, request.content.clone());
+        Ok(())
+    }
+
+    /// Close the menu of a widget.
+    pub fn close_popup(&mut self, widget_id: WidgetId) {
+        let menus: Vec<WidgetId> = self
+            .menus
+            .iter()
+            .filter(|(_, owner)| **owner == widget_id)
+            .map(|(menu_id, _)| *menu_id)
+            .collect();
+        for menu_id in menus {
+            self.close_menu_surface(menu_id);
+        }
+    }
+
+    /// Close every open menu.
+    fn close_menu(&mut self) {
+        let menus: Vec<WidgetId> = self.menus.keys().copied().collect();
+        for menu_id in menus {
+            self.close_menu_surface(menu_id);
+        }
+    }
+
+    fn close_menu_surface(&mut self, menu_id: WidgetId) {
+        self.menus.remove(&menu_id);
+        self.menu_content.remove(&menu_id);
+        if let Some(window) = self.windows.remove(&menu_id) {
+            window.layer_surface.destroy();
+            window.surface.destroy();
+        }
+        if self.pointer_in_popup.is_some() {
+            self.pointer_in_popup = None;
+        }
+    }
+
+    /// The widget whose menu owns the given surface.
+    fn menu_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<WidgetId> {
+        self.menus
+            .iter()
+            .find(|(menu_id, _)| {
+                self.windows
+                    .get(menu_id)
+                    .is_some_and(|window| window.surface.id() == surface.id())
+            })
+            .map(|(_, owner)| *owner)
     }
 
     fn take_events(&mut self) -> Vec<PlatformEvent> {
@@ -281,6 +399,12 @@ impl WaylandState {
             window.width = width;
             window.height = height;
         }
+
+        // A menu surface shows the pixels the script drew for it.
+        if let Some(content) = self.menu_content.get(&widget_id).cloned() {
+            self.present(widget_id, &content, false);
+        }
+
         self.events.push_back(PlatformEvent::Resized {
             widget_id,
             width,
@@ -331,6 +455,10 @@ impl WaylandState {
                 width: spec.width,
                 height: spec.height,
                 anchor: spec.anchor,
+                margin_top: spec.margin_top,
+                margin_right: spec.margin_right,
+                margin_bottom: spec.margin_bottom,
+                margin_left: spec.margin_left,
                 configured: false,
                 has_buffer: false,
                 frame_callback: None,
@@ -572,6 +700,18 @@ impl PlatformHost for WaylandPlatform {
     fn reset_frame_callback(&mut self, widget_id: WidgetId) {
         self.state.reset_frame_callback(widget_id);
     }
+
+    fn show_popup(
+        &mut self,
+        widget_id: WidgetId,
+        request: &PopupRequest,
+    ) -> Result<(), PlatformError> {
+        self.state.show_popup(widget_id, request)
+    }
+
+    fn close_popup(&mut self, widget_id: WidgetId) {
+        self.state.close_popup(widget_id);
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
@@ -748,10 +888,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                let widget_id = state.widget_for_surface(&surface);
-                state.pointer_focus = widget_id;
                 state.pointer_x = surface_x;
                 state.pointer_y = surface_y;
+
+                // The pointer is over a menu: its events belong to the menu,
+                // not to the widget underneath.
+                if let Some(owner) = state.menu_for_surface(&surface) {
+                    state.pointer_in_popup = Some(owner);
+                    return;
+                }
+
+                let widget_id = state.widget_for_surface(&surface);
+                state.pointer_focus = widget_id;
                 if let Some(widget_id) = widget_id {
                     state.push_pointer(
                         widget_id,
@@ -783,6 +931,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             } => {
                 state.pointer_x = surface_x;
                 state.pointer_y = surface_y;
+                if let Some(widget_id) = state.pointer_in_popup {
+                    state.events.push_back(PlatformEvent::PopupPointer {
+                        widget_id,
+                        x: surface_x as f32,
+                        y: surface_y as f32,
+                        button: 0,
+                        pressed: false,
+                    });
+                    return;
+                }
                 if let Some(widget_id) = state.pointer_focus {
                     state.push_pointer(
                         widget_id,
@@ -799,15 +957,31 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 state: button_state,
                 ..
             } => {
-                let Some(widget_id) = state.pointer_focus else {
-                    return;
-                };
-
                 let (mask, dom_button) = match button {
                     BTN_LEFT => (1, 0),
                     BTN_RIGHT => (2, 2),
                     BTN_MIDDLE => (4, 1),
                     _ => return,
+                };
+
+                // A click inside a menu selects a row.
+                if let Some(widget_id) = state.pointer_in_popup {
+                    let pressed = matches!(
+                        button_state,
+                        WEnum::Value(wl_pointer::ButtonState::Pressed)
+                    );
+                    state.events.push_back(PlatformEvent::PopupPointer {
+                        widget_id,
+                        x: state.pointer_x as f32,
+                        y: state.pointer_y as f32,
+                        button: dom_button,
+                        pressed,
+                    });
+                    return;
+                }
+
+                let Some(widget_id) = state.pointer_focus else {
+                    return;
                 };
 
                 match button_state {

@@ -1,0 +1,154 @@
+//! The event object delivered to widget listeners.
+//!
+//! Widjet widgets are flat, independent surfaces: there is no target tree, so
+//! events never bubble and `stopPropagation` is a no-op. The event model is
+//! implemented here in Rust so that it lives next to the widget class instead
+//! of being patched onto the prototype from JavaScript.
+
+use std::cell::Cell;
+
+use rquickjs::{Ctx, JsLifetime, Object, class::Trace, function::Opt};
+
+/// A flat event delivered to a widget.
+#[derive(JsLifetime)]
+#[rquickjs::class(rename_all = "camelCase")]
+pub struct WidgetEvent {
+    pub kind: String,
+    x: f64,
+    y: f64,
+    button: u32,
+    buttons: u32,
+    width: u32,
+    height: u32,
+    time_stamp: f64,
+    /// Extra information about the event, such as the selected menu row.
+    pub detail: f64,
+    #[qjs(skip_trace)]
+    pub default_prevented: Cell<bool>,
+    #[qjs(skip_trace)]
+    pub immediate_propagation_stopped: Cell<bool>,
+}
+
+impl WidgetEvent {
+    /// Build an event for a native delivery.
+    pub fn native(
+        kind: &str,
+        x: f64,
+        y: f64,
+        button: u32,
+        buttons: u32,
+        width: u32,
+        height: u32,
+        time_stamp: f64,
+        detail: f64,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            x,
+            y,
+            button,
+            buttons,
+            width,
+            height,
+            time_stamp,
+            detail,
+            default_prevented: Cell::new(false),
+            immediate_propagation_stopped: Cell::new(false),
+        }
+    }
+}
+
+impl<'js> Trace<'js> for WidgetEvent {
+    fn trace<'a>(&self, _tracer: rquickjs::class::Tracer<'a, 'js>) {}
+}
+
+#[rquickjs::methods(rename_all = "camelCase")]
+impl WidgetEvent {
+    /// `new WidgetEvent(type, init?)`
+    #[qjs(constructor)]
+    fn js_new(ctx: Ctx<'_>, kind: String, init: Opt<Object<'_>>) -> rquickjs::Result<Self> {
+        let mut event = Self::native(&kind, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0);
+        if let Some(init) = init.0 {
+            event.x = init.get::<_, Option<f64>>("x")?.unwrap_or(0.0);
+            event.y = init.get::<_, Option<f64>>("y")?.unwrap_or(0.0);
+            event.button = init.get::<_, Option<u32>>("button")?.unwrap_or(0);
+            event.buttons = init.get::<_, Option<u32>>("buttons")?.unwrap_or(0);
+            event.width = init.get::<_, Option<u32>>("width")?.unwrap_or(0);
+            event.height = init.get::<_, Option<u32>>("height")?.unwrap_or(0);
+            event.time_stamp = init.get::<_, Option<f64>>("timeStamp")?.unwrap_or(0.0);
+        }
+        let _ = ctx;
+        Ok(event)
+    }
+
+    #[qjs(get, rename = "type")]
+    fn event_type(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[qjs(get)]
+    fn x(&self) -> f64 {
+        self.x
+    }
+
+    #[qjs(get, rename = "clientX")]
+    fn client_x(&self) -> f64 {
+        self.x
+    }
+
+    #[qjs(get)]
+    fn y(&self) -> f64 {
+        self.y
+    }
+
+    #[qjs(get, rename = "clientY")]
+    fn client_y(&self) -> f64 {
+        self.y
+    }
+
+    #[qjs(get)]
+    fn button(&self) -> u32 {
+        self.button
+    }
+
+    #[qjs(get)]
+    fn buttons(&self) -> u32 {
+        self.buttons
+    }
+
+    #[qjs(get)]
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[qjs(get)]
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[qjs(get, rename = "timeStamp")]
+    fn time_stamp(&self) -> f64 {
+        self.time_stamp
+    }
+
+    #[qjs(get)]
+    fn detail(&self) -> f64 {
+        self.detail
+    }
+
+    #[qjs(get, rename = "defaultPrevented")]
+    fn default_prevented(&self) -> bool {
+        self.default_prevented.get()
+    }
+
+    fn prevent_default(&self) {
+        self.default_prevented.set(true);
+    }
+
+    /// No-op: widget events are flat and never bubble.
+    fn stop_propagation(&self) {}
+
+    fn stop_immediate_propagation(&self) {
+        self.immediate_propagation_stopped.set(true);
+    }
+}

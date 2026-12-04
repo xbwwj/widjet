@@ -3,8 +3,28 @@
 //! The platform backend does not know about JavaScript, canvas objects, or task
 //! queues. It only waits for native events and performs native surface
 //! operations requested by `ScriptThread` through these traits.
+//!
+//! # Backends
+//!
+//! Only Wayland exists today ([`crate::wayland`]). The traits below are
+//! shaped so that a Windows or macOS backend can be added without touching
+//! the script thread:
+//!
+//! * `PlatformEventSource` is already backend neutral: it only reports
+//!   native events and never calls JavaScript.
+//! * `PlatformHost` describes a surface in terms of a CPU `Snapshot`. A
+//!   Windows or macOS backend would keep the same shape and upload the
+//!   snapshot through D3D11 / Metal, or extend `present` with an optional
+//!   texture handle.
+//! * Popups are requested through `PlatformHost::show_popup`; a Windows
+//!   backend would map it to a `TrackPopupMenu`, a macOS backend to an
+//!   `NSMenu`.
+//!
+//! See `docs/platform-backends.md` for the detailed sketch.
+//!
+//! A headless backend for tests lives in [`mock`].
 
-use std::{error::Error, fmt, time::Duration};
+use std::{error::Error, fmt, sync::Arc, time::Duration};
 
 use crate::{
     canvas::{Snapshot, WidgetId, WidgetSpec},
@@ -32,6 +52,15 @@ pub enum PlatformEvent {
     FrameReady {
         widget_id: WidgetId,
     },
+    /// A pointer event inside a native popup menu.
+    PopupPointer {
+        widget_id: WidgetId,
+        x: f32,
+        y: f32,
+        button: u32,
+        /// Whether the pointer button went down.
+        pressed: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +83,42 @@ impl fmt::Display for PlatformError {
 }
 
 impl Error for PlatformError {}
+
+/// A native popup menu anchored to a widget.
+///
+/// The pixels are produced by the script thread: the script draws the menu
+/// into a canvas, so the backend only has to blit them.
+/// One clickable row of a popup menu.
+#[derive(Debug, Clone, Copy, rquickjs::JsLifetime)]
+pub struct PopupRow {
+    pub top: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, rquickjs::JsLifetime)]
+pub struct PopupRequest {
+    /// Anchor position inside the widget surface.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// The rendered menu contents, premultiplied RGBA8.
+    pub content: Arc<Snapshot>,
+    /// The clickable rows of the menu, in surface coordinates.
+    pub rows: Vec<PopupRow>,
+}
+
+/// A native operation requested by JavaScript.
+///
+/// JavaScript never reaches a backend directly: it pushes a command into the
+/// shared command queue and the script thread performs it.
+#[derive(Debug, Clone, rquickjs::JsLifetime)]
+pub enum HostCommand {
+    ShowPopup {
+        widget_id: WidgetId,
+        request: PopupRequest,
+    },
+}
 
 /// Wait for native events and return the events observed during one dispatch.
 ///
@@ -81,9 +146,20 @@ pub trait PlatformHost {
     fn has_pending_frame_callback(&self, widget_id: WidgetId) -> bool;
     fn request_frame_callback(&mut self, widget_id: WidgetId);
     fn reset_frame_callback(&mut self, widget_id: WidgetId);
+
+    /// Show a native popup menu anchored to a widget.
+    ///
+    /// Backends that cannot provide a native popup may ignore the request;
+    /// the script thread then keeps the menu open in-script.
+    fn show_popup(&mut self, widget_id: WidgetId, request: &PopupRequest) -> Result<(), PlatformError>;
+
+    /// Close the popup owned by a widget, if any.
+    fn close_popup(&mut self, widget_id: WidgetId);
 }
 
 /// A native backend combines event delivery and surface hosting.
 pub trait Platform: PlatformEventSource + PlatformHost {}
 
 impl<T> Platform for T where T: PlatformEventSource + PlatformHost {}
+
+pub mod mock;

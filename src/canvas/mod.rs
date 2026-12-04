@@ -16,7 +16,7 @@ pub mod widget;
 
 pub use command::{CanvasCommand, FillRule, ImageSource};
 pub use store::CanvasStore;
-pub use widget::{WidgetState, WidgetStore};
+pub use widget::WidgetStore;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextAlign {
@@ -75,7 +75,7 @@ pub struct WidgetSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CanvasId(pub u64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, rquickjs::JsLifetime)]
 pub struct Size {
     pub width: u32,
     pub height: u32,
@@ -123,7 +123,7 @@ impl CanvasOwner {
 /// A CPU snapshot of a canvas.
 ///
 /// Pixels are premultiplied RGBA8, row-major, matching vello's pixmap layout.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rquickjs::JsLifetime)]
 pub struct Snapshot {
     pub size: Size,
     pub data: Vec<u8>,

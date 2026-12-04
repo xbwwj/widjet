@@ -18,6 +18,14 @@ pub struct WidgetState {
     pub materialized: bool,
     /// Current JS-visible size, updated by setters and compositor configure.
     pub size: Size,
+    /// Whether JavaScript has a frame callback pending for this surface.
+    ///
+    /// The host reads this flag to decide whether to ask the compositor for a
+    /// frame. It is the scheduling truth, so the host never has to call into
+    /// JavaScript to find out whether a frame is pending.
+    pub wants_animation_frame: bool,
+    /// Whether the compositor signalled a frame for this surface.
+    pub frame_ready: bool,
     pub last_animation_frame_ms: Option<f64>,
     pub frame_callback_since_ms: Option<f64>,
     pub watchdog_fallback: bool,
@@ -40,10 +48,14 @@ impl Default for WidgetStore {
 
 impl WidgetStore {
     pub fn new() -> Self {
-        Self {
+        let mut store = Self {
             next_id: 1,
             entries: HashMap::new(),
-        }
+        };
+        // Widget id 0 is reserved for the global animation timeline, which
+        // has no surface of its own.
+        store.register(0, WidgetSpec::default());
+        store
     }
 
     pub fn allocate_id(&mut self) -> WidgetId {
@@ -61,6 +73,8 @@ impl WidgetStore {
                 applied_revision: None,
                 materialized: false,
                 size: Size::new(spec.width, spec.height),
+                wants_animation_frame: false,
+                frame_ready: false,
                 last_animation_frame_ms: None,
                 frame_callback_since_ms: None,
                 watchdog_fallback: false,
@@ -68,6 +82,15 @@ impl WidgetStore {
                 removed: false,
             },
         );
+    }
+
+    /// Record whether JavaScript is waiting for an animation frame.
+    pub fn set_wants_animation_frame(&mut self, id: WidgetId, wants: bool) {
+        if let Some(entry) = self.entries.get_mut(&id)
+            && !entry.removed
+        {
+            entry.wants_animation_frame = wants;
+        }
     }
 
     pub fn mark_materialized(&mut self, id: WidgetId) {

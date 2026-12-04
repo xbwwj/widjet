@@ -2,15 +2,7 @@ use std::{fs, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use log::error;
-
-use crate::{script_thread::ScriptThread, wayland::WaylandPlatform};
-
-mod canvas;
-mod js;
-mod platform;
-mod script_thread;
-mod task;
-mod wayland;
+use widjet::{script_thread::ScriptThread, wayland::WaylandPlatform};
 
 /// A lightweight widget runtime for Wayland.
 #[derive(Debug, Parser)]
@@ -18,6 +10,10 @@ mod wayland;
 struct Cli {
     /// Path to the JavaScript widget script.
     script: PathBuf,
+
+    /// Arguments handed to the script as `process.args`.
+    #[arg(trailing_var_arg = true)]
+    args: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -41,8 +37,8 @@ fn main() -> ExitCode {
         }
     };
 
-    match ScriptThread::new(platform).run(&js) {
-        Ok(()) => ExitCode::SUCCESS,
+    match ScriptThread::new(platform).run(&js, cli.args) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(0)),
         Err(error) => {
             error!("widjet: {error}");
             ExitCode::FAILURE

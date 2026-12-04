@@ -1,6 +1,19 @@
 //! The single-threaded JS runtime and event loop.
+//!
+//! The loop follows the browser model: native events are normalized into
+//! tasks, one task is executed per iteration, a microtask checkpoint runs
+//! after every task, and the rendering step runs the animation frame
+//! callbacks before the canvases are presented.
+//!
+//! The scheduling truth lives in the host: `WidgetState` records whether a
+//! surface waits for a frame, so the loop never has to call into JavaScript
+//! to find out what the script wants.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use log::error;
 use rquickjs::{Context, Function, Runtime};
@@ -8,8 +21,8 @@ use thiserror::Error;
 
 use crate::{
     canvas::{CanvasId, CanvasOwner, CanvasStore, Size, WidgetId, WidgetStore},
-    js::{self, TimerRegistry},
-    platform::{Platform, PlatformError, PlatformEvent},
+    js::{self, TimerRegistry, GLOBAL_TIMELINE_ID},
+    platform::{HostCommand, Platform, PlatformError, PlatformEvent, PopupRow},
     task::{Message, MessageQueue, TaskSource},
 };
 
@@ -23,7 +36,7 @@ pub enum ScriptThreadError {
 
 impl From<PlatformError> for ScriptThreadError {
     fn from(value: PlatformError) -> Self {
-        Self::Platform(value)
+        ScriptThreadError::Platform(value)
     }
 }
 
@@ -35,12 +48,25 @@ pub struct ScriptThread<P: Platform> {
 
     canvases: Rc<RefCell<CanvasStore>>,
     widgets: Rc<RefCell<WidgetStore>>,
+    commands: Rc<RefCell<Vec<HostCommand>>>,
+    exit: Rc<Cell<Option<i32>>>,
+    /// The rows of the popup menu that is currently open.
+    popup_rows: Rc<RefCell<Vec<PopupRow>>>,
 
     platform: P,
     messages: MessageQueue,
     running: bool,
+    exit_code: Option<i32>,
     global_last_animation_frame_ms: f64,
-    global_animation_frame_task_queued: bool,
+}
+
+impl<P: Platform> Drop for ScriptThread<P> {
+    fn drop(&mut self) {
+        // The timer registry keeps persistent JavaScript callbacks. Release
+        // them while the context is still alive, otherwise the runtime would
+        // be freed with objects still referenced from Rust.
+        self.timers.borrow_mut().clear_all();
+    }
 }
 
 impl<P: Platform> ScriptThread<P> {
@@ -51,8 +77,6 @@ impl<P: Platform> ScriptThread<P> {
         let runtime = Runtime::new().expect("failed to create JS runtime");
         let context = Context::full(&runtime).expect("failed to create JS context");
         let timers = Rc::new(RefCell::new(TimerRegistry::new()));
-
-        js::install(&context, timers.clone(), canvases.clone(), widgets.clone());
         let global_last_animation_frame_ms = timers.borrow().now_ms();
 
         Self {
@@ -61,24 +85,44 @@ impl<P: Platform> ScriptThread<P> {
             runtime,
             canvases,
             widgets,
+            commands: Rc::new(RefCell::new(Vec::new())),
+            exit: Rc::new(Cell::new(None)),
+            popup_rows: Rc::new(RefCell::new(Vec::new())),
             platform,
             messages: MessageQueue::default(),
             running: true,
+            exit_code: None,
             global_last_animation_frame_ms,
-            global_animation_frame_task_queued: false,
         }
     }
 
-    pub fn run(mut self, user_code: &str) -> Result<(), ScriptThreadError> {
+    /// Run a user script and its event loop.
+    ///
+    /// `args` is the command line tail, exposed to the script as
+    /// `process.args`.
+    pub fn run(mut self, user_code: &str, args: Vec<String>) -> Result<i32, ScriptThreadError> {
+        js::install(
+            &self.context,
+            self.timers.clone(),
+            self.canvases.clone(),
+            self.widgets.clone(),
+            self.exit.clone(),
+            self.commands.clone(),
+            args,
+        );
+
         // initial eval
         self.eval_script(user_code)
-            .map_err(|error| ScriptThreadError::UserScript(error.to_string()))?;
+            .map_err(ScriptThreadError::UserScript)?;
         self.microtask_checkpoint();
         self.reconcile_platform_widgets();
 
         while self.running {
-            // TODO: timer should be changed to poll till next deadline,
-            // rather than expire check
+            // `process.exit()` asks the loop to stop.
+            if self.take_exit_request().is_some() {
+                break;
+            }
+
             self.schedule_due_timer();
 
             if let Some(message) = self.messages.pop() {
@@ -88,13 +132,24 @@ impl<P: Platform> ScriptThread<P> {
                 self.schedule_due_timer();
             }
 
+            self.drain_host_commands();
             self.update_rendering();
-            if !self.running {
+
+            // The script may have asked to exit while it ran.
+            if self.take_exit_request().is_some() {
                 break;
             }
-            self.prepare_animation_frame_tasks();
 
-            // TODO: the platform event gathering should be put at beginning of the loop
+            // The loop stays alive while something references it. A live
+            // widget or a referenced timer keeps the process running; an
+            // unreferenced timer does not. Without this check the loop would
+            // block forever in `dispatch` once the script is done.
+            if !self.keeps_running() {
+                break;
+            }
+
+            // TODO: timer should be changed to poll till next deadline,
+            // rather than expire check
             let timeout = match self.messages.is_empty() {
                 true => self.next_timeout(),
                 false => Default::default(),
@@ -106,13 +161,50 @@ impl<P: Platform> ScriptThread<P> {
             self.check_frame_watchdog();
         }
 
-        Ok(())
+        Ok(self.exit_code.unwrap_or(0))
     }
 
-    pub(crate) fn eval_script(&self, code: &str) -> rquickjs::Result<()> {
-        self.context.with(|ctx| {
-            ctx.eval::<rquickjs::Value, _>(code.as_bytes())?;
-            Ok(())
+    /// Take the exit request of `process.exit()`, if there is one.
+    fn take_exit_request(&mut self) -> Option<i32> {
+        let code = self.exit.get()?;
+        self.exit_code = Some(code);
+        self.running = false;
+        Some(code)
+    }
+
+    /// Whether the event loop still has work that keeps the process alive.
+    ///
+    /// This is the Node.js distinction between a referenced and an
+    /// unreferenced resource. A script without a widget is a perfectly
+    /// normal state: it simply exits when nothing keeps it alive.
+    fn keeps_running(&self) -> bool {
+        if self.timers.borrow().has_referenced_timer() {
+            return true;
+        }
+        self.widgets.borrow().snapshots().iter().any(|(widget_id, state)| {
+            *widget_id != GLOBAL_TIMELINE_ID && !state.removed && state.materialized
+        })
+    }
+
+    /// Evaluate a script and report the exception with its message and stack.
+    pub(crate) fn eval_script(&self, code: &str) -> Result<(), String> {
+        self.context.with(|ctx| match ctx.eval::<rquickjs::Value, _>(code.as_bytes()) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let exception = ctx.catch();
+                let message = exception
+                    .as_object()
+                    .and_then(|object| object.get::<_, String>("message").ok())
+                    .unwrap_or_default();
+                let stack = exception
+                    .as_object()
+                    .and_then(|object| object.get::<_, String>("stack").ok())
+                    .unwrap_or_default();
+                if message.is_empty() && stack.is_empty() {
+                    return Err(error.to_string());
+                }
+                Err(format!("{message}\n{stack}").trim().to_string())
+            }
         })
     }
 
@@ -168,19 +260,11 @@ impl<P: Platform> ScriptThread<P> {
         }
     }
 
-    pub(crate) fn has_animation_frame(&self, timeline_id: WidgetId) -> bool {
-        self.context
-            .with(|ctx| {
-                let function: Function = ctx.globals().get("__widjet_has_frames")?;
-                function.call::<_, bool>((timeline_id,))
-            })
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn run_animation_frame(&self, timeline_id: WidgetId, timestamp_ms: f64) {
+    /// Run the animation frame callbacks of one surface.
+    pub(crate) fn run_animation_frame(&self, widget_id: WidgetId, timestamp_ms: f64) {
         let result = self.context.with(|ctx| {
-            let function: Function = ctx.globals().get("__widjet_frame")?;
-            function.call::<_, u32>((timeline_id, timestamp_ms))?;
+            let function: Function = ctx.globals().get("__widjet_run_frame")?;
+            function.call::<_, u32>((widget_id, timestamp_ms))?;
             Ok::<_, rquickjs::Error>(())
         });
         if let Err(error) = result {
@@ -208,11 +292,16 @@ impl<P: Platform> ScriptThread<P> {
         button: u32,
         buttons: u32,
     ) {
-        self.dispatch_event(widget_id, kind, x, y, button, buttons, 0, 0);
+        self.dispatch_event(widget_id, kind, x, y, button, buttons, 0, 0, 0.0);
     }
 
     pub(crate) fn dispatch_resize_event(&self, widget_id: WidgetId, width: u32, height: u32) {
-        self.dispatch_event(widget_id, "resize", 0.0, 0.0, 0, 0, width, height);
+        self.dispatch_event(widget_id, "resize", 0.0, 0.0, 0, 0, width, height, 0.0);
+    }
+
+    /// Deliver a menu selection to a widget.
+    pub(crate) fn dispatch_menu_event(&self, widget_id: WidgetId, index: u32) {
+        self.dispatch_event(widget_id, "menuaction", 0.0, 0.0, 0, 0, 0, 0, f64::from(index));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,7 +315,9 @@ impl<P: Platform> ScriptThread<P> {
         buttons: u32,
         width: u32,
         height: u32,
+        detail: f64,
     ) {
+        let time_stamp = self.now_ms();
         let result = self.context.with(|ctx| {
             let function: Function = ctx.globals().get("__widjet_dispatch")?;
             let params = vec![
@@ -236,12 +327,29 @@ impl<P: Platform> ScriptThread<P> {
                 f64::from(buttons),
                 f64::from(width),
                 f64::from(height),
+                time_stamp,
+                detail,
             ];
             function.call::<_, bool>((widget_id, kind.to_string(), params))?;
             Ok::<_, rquickjs::Error>(())
         });
         if let Err(error) = result {
             error!("widjet: event dispatch failed: {error}");
+        }
+    }
+
+    /// Perform the native operations the script asked for.
+    fn drain_host_commands(&mut self) {
+        let commands: Vec<HostCommand> = self.commands.borrow_mut().drain(..).collect();
+        for command in commands {
+            match command {
+                HostCommand::ShowPopup { widget_id, request } => {
+                    *self.popup_rows.borrow_mut() = request.rows.clone();
+                    if let Err(error) = self.platform.show_popup(widget_id, &request) {
+                        error!("widjet: failed to show popup: {error}");
+                    }
+                }
+            }
         }
     }
 
@@ -297,59 +405,115 @@ impl<P: Platform> ScriptThread<P> {
         self.widgets.borrow_mut().remove(widget_id);
     }
 
-    fn prepare_animation_frame_tasks(&mut self) {
+    /// The rendering step.
+    ///
+    /// Like the browser, the animation frame callbacks run first and the
+    /// canvases are presented afterwards, so a frame is drawn in one go.
+    fn update_rendering(&mut self) {
+        self.run_ready_frames();
+        self.present_dirty_canvases();
+        self.request_missing_frame_callbacks();
+    }
+
+    /// Run the animation frame callbacks of every surface the compositor is
+    /// ready for.
+    fn run_ready_frames(&mut self) {
         let now = self.now_ms();
 
-        // Global rAF remains a timer-clock compatibility path. Surface-bound
-        // callbacks are driven independently by each native frame callback.
-        if self.has_animation_frame(0) && now >= self.global_last_animation_frame_ms + 16.0 {
-            self.queue_animation_frame(0);
+        // The global timeline has no surface, so it follows the timer clock.
+        let global_ready = {
+            let widgets = self.widgets.borrow();
+            widgets
+                .get(GLOBAL_TIMELINE_ID)
+                .is_some_and(|state| state.wants_animation_frame)
+        };
+        if global_ready && now >= self.global_last_animation_frame_ms + 16.0 {
+            self.run_animation_frame(GLOBAL_TIMELINE_ID, now);
+            self.global_last_animation_frame_ms = now;
         }
 
-        let entries = self.widgets.borrow().snapshots();
-        for (widget_id, state) in entries {
-            if state.removed || !state.materialized || !self.has_animation_frame(widget_id) {
-                continue;
-            }
-            if self.platform.is_widget_configured(widget_id)
-                && !self.platform.has_pending_frame_callback(widget_id)
-                && self.animation_frame_due(state, now)
-            {
-                self.queue_animation_frame(widget_id);
-            }
-        }
-    }
+        let ready: Vec<WidgetId> = {
+            let widgets = self.widgets.borrow();
+            widgets
+                .snapshots()
+                .into_iter()
+                .filter(|(widget_id, state)| {
+                    *widget_id != GLOBAL_TIMELINE_ID
+                        && !state.removed
+                        && state.materialized
+                        && state.wants_animation_frame
+                        && state.frame_ready
+                })
+                .map(|(widget_id, _)| widget_id)
+                .collect()
+        };
 
-    fn animation_frame_due(&self, state: crate::canvas::WidgetState, now_ms: f64) -> bool {
-        now_ms >= state.last_animation_frame_ms.unwrap_or(now_ms) + 16.0
-    }
-
-    fn next_animation_frame_ms(&self, state: crate::canvas::WidgetState, now_ms: f64) -> f64 {
-        state.last_animation_frame_ms.unwrap_or(now_ms) + 16.0
-    }
-
-    fn queue_animation_frame(&mut self, widget_id: WidgetId) {
-        if widget_id == 0 {
-            if self.global_animation_frame_task_queued {
-                return;
-            }
-            self.global_animation_frame_task_queued = true;
-        } else {
-            let state = { self.widgets.borrow().get(widget_id) };
-            let Some(state) = state else {
-                return;
-            };
-            if state.removed || !state.materialized || state.animation_frame_task_queued {
-                return;
-            }
+        for widget_id in ready {
             self.widgets
                 .borrow_mut()
                 .update_runtime(widget_id, |state| {
-                    state.animation_frame_task_queued = true;
+                    state.frame_ready = false;
+                    state.frame_callback_since_ms = None;
+                    state.watchdog_fallback = false;
+                });
+            let start = self.now_ms();
+            self.run_animation_frame(widget_id, start);
+            let end = self.now_ms();
+            self.widgets
+                .borrow_mut()
+                .update_runtime(widget_id, |state| {
+                    state.last_animation_frame_ms = Some(end);
                 });
         }
-        self.messages
-            .push(TaskSource::Rendering, Message::AnimationFrame { widget_id });
+    }
+
+    /// Present every canvas that changed since the last frame.
+    fn present_dirty_canvases(&mut self) {
+        let dirty = self.canvases.borrow().dirty_ids();
+        for canvas_id in dirty {
+            self.present_canvas(canvas_id);
+        }
+    }
+
+    /// Ask the compositor for a frame for every surface that wants one.
+    fn request_missing_frame_callbacks(&mut self) {
+        let entries = self.widgets.borrow().snapshots();
+        let now = self.now_ms();
+        for (widget_id, state) in entries {
+            if state.removed || !state.materialized {
+                continue;
+            }
+            if !state.wants_animation_frame {
+                if self.platform.has_pending_frame_callback(widget_id) {
+                    self.platform.reset_frame_callback(widget_id);
+                }
+                self.widgets
+                    .borrow_mut()
+                    .update_runtime(widget_id, |state| {
+                        state.frame_callback_since_ms = None;
+                        state.watchdog_fallback = false;
+                    });
+                continue;
+            }
+
+            if state.watchdog_fallback || !self.platform.is_widget_configured(widget_id) {
+                continue;
+            }
+
+            if !self.platform.has_pending_frame_callback(widget_id) {
+                self.platform.request_frame_callback(widget_id);
+            }
+            let pending = self.platform.has_pending_frame_callback(widget_id);
+            self.widgets
+                .borrow_mut()
+                .update_runtime(widget_id, |state| {
+                    state.frame_callback_since_ms = if pending {
+                        Some(state.frame_callback_since_ms.unwrap_or(now))
+                    } else {
+                        None
+                    };
+                });
+        }
     }
 
     /// Check if there are timer due.
@@ -383,37 +547,6 @@ impl<P: Platform> ScriptThread<P> {
                 height,
             } => self.dispatch_resize_event(widget_id, width, height),
             Message::Close { widget_id } => self.close_widget(widget_id),
-            Message::AnimationFrame { widget_id } => {
-                if widget_id == 0 {
-                    self.global_animation_frame_task_queued = false;
-                    let now = self.now_ms();
-                    self.run_animation_frame(widget_id, now);
-                    self.global_last_animation_frame_ms = now;
-                } else {
-                    let active = self.widgets.borrow().is_active(widget_id);
-                    self.widgets
-                        .borrow_mut()
-                        .update_runtime(widget_id, |state| {
-                            state.animation_frame_task_queued = false;
-                        });
-                    if active {
-                        self.widgets
-                            .borrow_mut()
-                            .update_runtime(widget_id, |state| {
-                                state.frame_callback_since_ms = None;
-                                state.watchdog_fallback = false;
-                            });
-                        let now = self.now_ms();
-                        self.run_animation_frame(widget_id, now);
-                        let frame_end = self.now_ms();
-                        self.widgets
-                            .borrow_mut()
-                            .update_runtime(widget_id, |state| {
-                                state.last_animation_frame_ms = Some(frame_end);
-                            });
-                    }
-                }
-            }
             Message::Timer => {
                 self.run_next_due_timer();
             }
@@ -450,9 +583,42 @@ impl<P: Platform> ScriptThread<P> {
                     .messages
                     .push(TaskSource::UserInteraction, Message::Close { widget_id }),
                 PlatformEvent::FrameReady { widget_id } => {
-                    self.queue_animation_frame(widget_id);
+                    self.widgets
+                        .borrow_mut()
+                        .update_runtime(widget_id, |state| state.frame_ready = true);
                 }
+                PlatformEvent::PopupPointer {
+                    widget_id,
+                    x,
+                    y,
+                    button,
+                    pressed,
+                } => self.handle_popup_pointer(widget_id, x, y, button, pressed),
             }
+        }
+    }
+
+    /// Map a click inside the native popup to a menu row.
+    fn handle_popup_pointer(
+        &mut self,
+        widget_id: WidgetId,
+        _x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
+    ) {
+        if !pressed || button != 0 {
+            return;
+        }
+        let index = self.popup_rows.borrow().iter().position(|row| {
+            y >= row.top as f32 && y < (row.top + row.height) as f32
+        });
+
+        self.platform.close_popup(widget_id);
+        self.popup_rows.borrow_mut().clear();
+
+        if let Some(index) = index {
+            self.dispatch_menu_event(widget_id, index as u32);
         }
     }
 
@@ -499,51 +665,6 @@ impl<P: Platform> ScriptThread<P> {
         self.remove_widget(widget_id);
     }
 
-    fn update_rendering(&mut self) {
-        let dirty = self.canvases.borrow().dirty_ids();
-        for canvas_id in dirty {
-            self.present_canvas(canvas_id);
-        }
-
-        let entries = self.widgets.borrow().snapshots();
-        let now = self.now_ms();
-        for (widget_id, state) in entries {
-            if state.removed || !state.materialized {
-                continue;
-            }
-            if !self.has_animation_frame(widget_id) {
-                if self.platform.has_pending_frame_callback(widget_id) {
-                    self.platform.reset_frame_callback(widget_id);
-                }
-                self.widgets
-                    .borrow_mut()
-                    .update_runtime(widget_id, |state| {
-                        state.frame_callback_since_ms = None;
-                        state.watchdog_fallback = false;
-                    });
-                continue;
-            }
-
-            if state.watchdog_fallback || !self.platform.is_widget_configured(widget_id) {
-                continue;
-            }
-
-            if !self.platform.has_pending_frame_callback(widget_id) {
-                self.platform.request_frame_callback(widget_id);
-            }
-            let pending = self.platform.has_pending_frame_callback(widget_id);
-            self.widgets
-                .borrow_mut()
-                .update_runtime(widget_id, |state| {
-                    state.frame_callback_since_ms = if pending {
-                        Some(state.frame_callback_since_ms.unwrap_or(now))
-                    } else {
-                        None
-                    };
-                });
-        }
-    }
-
     fn present_canvas(&mut self, canvas_id: CanvasId) {
         let (owner, snapshot) = {
             let mut canvases = self.canvases.borrow_mut();
@@ -562,7 +683,11 @@ impl<P: Platform> ScriptThread<P> {
         };
         let presented = match widget_id {
             Some(widget_id) => {
-                let wants_frame = self.has_animation_frame(widget_id);
+                let wants_frame = self
+                    .widgets
+                    .borrow()
+                    .get(widget_id)
+                    .is_some_and(|state| state.wants_animation_frame);
                 self.platform.present(widget_id, &snapshot, wants_frame)
             }
             None => true,
@@ -576,19 +701,24 @@ impl<P: Platform> ScriptThread<P> {
         let now = self.now_ms();
         let mut deadline = self.next_timer_deadline_ms();
 
-        if self.has_animation_frame(0) {
+        if self
+            .widgets
+            .borrow()
+            .get(GLOBAL_TIMELINE_ID)
+            .is_some_and(|state| state.wants_animation_frame)
+        {
             let fallback = self.global_last_animation_frame_ms + 16.0;
             deadline = Some(deadline.map_or(fallback, |value| value.min(fallback)));
         }
 
         for (widget_id, state) in self.widgets.borrow().snapshots() {
-            if state.removed || !state.materialized || !self.has_animation_frame(widget_id) {
+            if state.removed || !state.materialized || !state.wants_animation_frame {
                 continue;
             }
             let frame_deadline = if self.platform.has_pending_frame_callback(widget_id) {
                 state.frame_callback_since_ms.unwrap_or(now) + 250.0
             } else if self.platform.is_widget_configured(widget_id) {
-                self.next_animation_frame_ms(state, now)
+                state.last_animation_frame_ms.unwrap_or(now) + 16.0
             } else {
                 continue;
             };
@@ -604,7 +734,7 @@ impl<P: Platform> ScriptThread<P> {
         for (widget_id, state) in entries {
             if state.removed
                 || !state.materialized
-                || !self.has_animation_frame(widget_id)
+                || !state.wants_animation_frame
                 || !self.platform.has_pending_frame_callback(widget_id)
             {
                 continue;
@@ -617,8 +747,8 @@ impl<P: Platform> ScriptThread<P> {
                     .update_runtime(widget_id, |state| {
                         state.frame_callback_since_ms = None;
                         state.watchdog_fallback = true;
+                        state.frame_ready = true;
                     });
-                self.queue_animation_frame(widget_id);
             }
         }
     }
