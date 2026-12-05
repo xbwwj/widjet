@@ -4,7 +4,7 @@ use rquickjs::{Class, Ctx, JsLifetime, Value, class::Trace, function::Opt};
 use vello_cpu::kurbo::{Affine, BezPath, Rect};
 
 use crate::canvas::{
-    CanvasCommand, CanvasId, CanvasStore, FillRule, ImageSource, Size, Snapshot,
+    CanvasCommand, CanvasId, CanvasStore, FillRule, ImageSource, Shadow, Size, Snapshot,
     state::{CanvasContextState, parse_color, parse_font, parse_text_align, parse_text_baseline},
 };
 
@@ -73,6 +73,22 @@ impl CanvasRenderingContext2D {
     fn transform(&self) -> Affine {
         self.state.borrow().transform
     }
+
+    /// The shadow of the next drawing operation, or `None` when it is
+    /// invisible and would only cost a filter layer.
+    fn shadow(&self) -> Option<Shadow> {
+        let state = self.state.borrow();
+        let color = state.effective_color(state.shadow_color);
+        if color.components[3] <= 0.0 {
+            return None;
+        }
+        Some(Shadow {
+            offset_x: state.shadow_offset_x,
+            offset_y: state.shadow_offset_y,
+            blur: state.shadow_blur,
+            color,
+        })
+    }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -116,6 +132,57 @@ impl CanvasRenderingContext2D {
     fn set_global_alpha(&self, value: f32) {
         if value.is_finite() && (0.0..=1.0).contains(&value) {
             self.state.borrow_mut().global_alpha = value;
+        }
+    }
+
+    #[qjs(get, rename = "shadowColor")]
+    fn shadow_color(&self) -> String {
+        self.state.borrow().shadow_color_css.clone()
+    }
+
+    #[qjs(set, rename = "shadowColor")]
+    fn set_shadow_color(&self, value: String) {
+        let Some(color) = parse_color(&value) else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        state.shadow_color = color;
+        state.shadow_color_css = value;
+    }
+
+    #[qjs(get, rename = "shadowBlur")]
+    fn shadow_blur(&self) -> f32 {
+        self.state.borrow().shadow_blur
+    }
+
+    #[qjs(set, rename = "shadowBlur")]
+    fn set_shadow_blur(&self, value: f32) {
+        if value.is_finite() && value >= 0.0 {
+            self.state.borrow_mut().shadow_blur = value;
+        }
+    }
+
+    #[qjs(get, rename = "shadowOffsetX")]
+    fn shadow_offset_x(&self) -> f32 {
+        self.state.borrow().shadow_offset_x
+    }
+
+    #[qjs(set, rename = "shadowOffsetX")]
+    fn set_shadow_offset_x(&self, value: f32) {
+        if value.is_finite() {
+            self.state.borrow_mut().shadow_offset_x = value;
+        }
+    }
+
+    #[qjs(get, rename = "shadowOffsetY")]
+    fn shadow_offset_y(&self) -> f32 {
+        self.state.borrow().shadow_offset_y
+    }
+
+    #[qjs(set, rename = "shadowOffsetY")]
+    fn set_shadow_offset_y(&self, value: f32) {
+        if value.is_finite() {
+            self.state.borrow_mut().shadow_offset_y = value;
         }
     }
 
@@ -381,10 +448,12 @@ impl CanvasRenderingContext2D {
             return;
         };
         let style = self.fill_color();
+        let shadow = self.shadow();
         let transform = self.transform();
         self.execute(CanvasCommand::FillRect {
             rect,
             style,
+            shadow,
             transform,
         });
     }
@@ -403,11 +472,13 @@ impl CanvasRenderingContext2D {
         };
         let style = self.stroke_color();
         let stroke = self.state.borrow().stroke();
+        let shadow = self.shadow();
         let transform = self.transform();
         self.execute(CanvasCommand::StrokeRect {
             rect,
             style,
             stroke,
+            shadow,
             transform,
         });
     }
@@ -419,11 +490,13 @@ impl CanvasRenderingContext2D {
             Some("evenodd") => FillRule::EvenOdd,
             _ => FillRule::NonZero,
         };
+        let shadow = self.shadow();
         let transform = self.transform();
         self.execute(CanvasCommand::FillPath {
             path,
             fill_rule,
             style,
+            shadow,
             transform,
         });
     }
@@ -432,11 +505,13 @@ impl CanvasRenderingContext2D {
         let path = self.current_path.borrow().clone();
         let style = self.stroke_color();
         let stroke = self.state.borrow().stroke();
+        let shadow = self.shadow();
         let transform = self.transform();
         self.execute(CanvasCommand::StrokePath {
             path,
             style,
             stroke,
+            shadow,
             transform,
         });
     }
@@ -590,6 +665,7 @@ impl CanvasRenderingContext2D {
             text_align,
             text_baseline,
             style,
+            shadow: self.shadow(),
             transform,
         });
     }
@@ -634,6 +710,7 @@ impl CanvasRenderingContext2D {
             text_baseline,
             style,
             stroke,
+            shadow: self.shadow(),
             transform,
         });
     }

@@ -16,7 +16,7 @@ pub mod widget;
 
 use crate::platform::PopupId;
 
-pub use command::{CanvasCommand, FillRule, ImageSource};
+pub use command::{CanvasCommand, FillRule, ImageSource, Shadow};
 pub use store::CanvasStore;
 pub use widget::WidgetStore;
 

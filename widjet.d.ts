@@ -206,6 +206,10 @@ declare class CanvasRenderingContext2D {
   fillStyle: string;
   strokeStyle: string;
   globalAlpha: number;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
   lineWidth: number;
   lineCap: "butt" | "round" | "square";
   lineJoin: "round" | "bevel" | "miter";

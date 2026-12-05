@@ -7,14 +7,31 @@ use parley::{
 };
 use vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
+    filter_effects::{EdgeMode, Filter, FilterPrimitive},
     kurbo::{Affine, BezPath, Rect},
     peniko::{Color, Fill},
 };
 
 use super::state::resolve_font_families;
 use super::{
-    CanvasCommand, FillRule, ImageSource, Size, Snapshot, TextAlign, TextBaseline, TextMetrics,
+    CanvasCommand, FillRule, ImageSource, Shadow, Size, Snapshot, TextAlign, TextBaseline,
+    TextMetrics,
 };
+
+/// Turn a canvas shadow into a vello drop shadow filter.
+///
+/// The canvas `shadowBlur` is roughly twice the Gaussian standard deviation,
+/// and the offset and blur are deliberately applied in device space by
+/// pushing the filter layer before the drawing transform.
+fn shadow_filter(shadow: &Shadow) -> Filter {
+    Filter::from_primitive(FilterPrimitive::DropShadow {
+        dx: shadow.offset_x,
+        dy: shadow.offset_y,
+        std_deviation: (shadow.blur / 2.0).max(0.0),
+        color: shadow.color,
+        edge_mode: EdgeMode::None,
+    })
+}
 
 /// Font stacks that were already logged, so that the diagnostic is not
 /// repeated for every single layout.
@@ -131,6 +148,7 @@ impl VelloCpuTarget {
     fn render_with_transform(
         &mut self,
         transform: Affine,
+        shadow: Option<&Shadow>,
         draw: impl FnOnce(&mut RenderContext, &mut Resources),
     ) {
         if self.size.is_empty() {
@@ -145,8 +163,20 @@ impl VelloCpuTarget {
             context.push_clip_path(path);
         }
 
+        // The filter layer is pushed while the transform is still identity,
+        // because canvas shadow offsets and blur are not affected by the
+        // current transformation matrix. The content is transformed below.
+        let filter = shadow.map(shadow_filter);
+        let filtered = filter.is_some();
+        if let Some(filter) = filter {
+            context.push_filter_layer(filter);
+        }
+
         context.set_transform(transform);
         draw(&mut context, &mut self.resources);
+        if filtered {
+            context.pop_layer();
+        }
         context.flush();
 
         for _ in 0..self.clips.len() {
@@ -393,6 +423,7 @@ impl VelloCpuTarget {
         text_baseline: TextBaseline,
         style: Color,
         stroke: Option<vello_cpu::kurbo::Stroke>,
+        shadow: Option<&Shadow>,
         transform: Affine,
     ) {
         let layout = self.layout_text(text, font_size, font_family, font_weight, max_width);
@@ -414,7 +445,7 @@ impl VelloCpuTarget {
             TextBaseline::Bottom => -height,
         };
 
-        self.render_with_transform(transform, move |context, resources| {
+        self.render_with_transform(transform, shadow, move |context, resources| {
             context.set_paint(style);
             Self::draw_text_layout(
                 context,
@@ -449,10 +480,11 @@ impl CanvasTarget for VelloCpuTarget {
             CanvasCommand::FillRect {
                 rect,
                 style,
+                shadow,
                 transform,
             } => {
                 let style = self.apply_global_alpha(style);
-                self.render_with_transform(transform, |context, _resources| {
+                self.render_with_transform(transform, shadow.as_ref(), |context, _resources| {
                     context.set_paint(style);
                     context.fill_rect(&rect);
                 });
@@ -461,10 +493,11 @@ impl CanvasTarget for VelloCpuTarget {
                 rect,
                 style,
                 stroke,
+                shadow,
                 transform,
             } => {
                 let style = self.apply_global_alpha(style);
-                self.render_with_transform(transform, |context, _resources| {
+                self.render_with_transform(transform, shadow.as_ref(), |context, _resources| {
                     context.set_paint(style);
                     context.set_stroke(stroke);
                     context.stroke_rect(&rect);
@@ -474,10 +507,11 @@ impl CanvasTarget for VelloCpuTarget {
                 path,
                 fill_rule,
                 style,
+                shadow,
                 transform,
             } => {
                 let style = self.apply_global_alpha(style);
-                self.render_with_transform(transform, |context, _resources| {
+                self.render_with_transform(transform, shadow.as_ref(), |context, _resources| {
                     context.set_fill_rule(match fill_rule {
                         FillRule::NonZero => Fill::NonZero,
                         FillRule::EvenOdd => Fill::EvenOdd,
@@ -490,10 +524,11 @@ impl CanvasTarget for VelloCpuTarget {
                 path,
                 style,
                 stroke,
+                shadow,
                 transform,
             } => {
                 let style = self.apply_global_alpha(style);
-                self.render_with_transform(transform, |context, _resources| {
+                self.render_with_transform(transform, shadow.as_ref(), |context, _resources| {
                     context.set_paint(style);
                     context.set_stroke(stroke);
                     context.stroke_path(&path);
@@ -544,6 +579,7 @@ impl CanvasTarget for VelloCpuTarget {
                 text_align,
                 text_baseline,
                 style,
+                shadow,
                 transform,
             } => {
                 self.render_text(
@@ -558,6 +594,7 @@ impl CanvasTarget for VelloCpuTarget {
                     text_baseline,
                     style,
                     None,
+                    shadow.as_ref(),
                     transform,
                 );
             }
@@ -573,6 +610,7 @@ impl CanvasTarget for VelloCpuTarget {
                 text_baseline,
                 style,
                 stroke,
+                shadow,
                 transform,
             } => {
                 self.render_text(
@@ -587,6 +625,7 @@ impl CanvasTarget for VelloCpuTarget {
                     text_baseline,
                     style,
                     Some(stroke),
+                    shadow.as_ref(),
                     transform,
                 );
             }

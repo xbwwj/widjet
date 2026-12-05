@@ -46,8 +46,12 @@ const BIG_TEXT_SECONDS = 3;
 
 /** The size of the huge topic text, the task name in front of the clock. */
 const BIG_TOPIC_SIZE = 260;
+/** The weight of the huge topic text. */
+const BIG_TOPIC_WEIGHT = 900;
 /** The size of the time below the huge topic. */
 const BIG_TIME_SIZE = 40;
+/** The weight of the time below the huge topic. */
+const BIG_TIME_WEIGHT = 900;
 /** The gap between the huge topic and the time below it. */
 const BIG_STACK_GAP = 20;
 /**
@@ -60,14 +64,45 @@ const BIG_BLOCK_OFFSET_Y = 0;
 
 /** The size of the topic on the first docked line, the bigger one. */
 const SMALL_TOPIC_SIZE = 28;
+/** The weight of the topic on the first docked line. */
+const SMALL_TOPIC_WEIGHT = 800;
 /** The size of the time on the second docked line, the smaller one. */
-const SMALL_TIME_SIZE = 12;
+const SMALL_TIME_SIZE = 16;
+/** The weight of the time on the second docked line. */
+const SMALL_TIME_WEIGHT = 900;
 /** The gap between the two docked lines. */
 const SMALL_STACK_GAP = 4;
 
 /** The empty space around the text, so no glyph is ever clipped. */
 const CONTENT_PADDING_X = 24;
 const CONTENT_PADDING_Y = 12;
+
+/**
+ * The halo of every text: a blurred shadow without an offset.
+ *
+ * It is a soft, symmetric dark edge, so it stays invisible on a dark
+ * background and keeps white text readable on a light one. There is no
+ * outline: a hard line next to a white glyph is an abrupt change, and it
+ * cuts through whatever text lies underneath.
+ *
+ * The big digits need a tighter and stronger halo than the huge topic,
+ * because they are read at a glance.
+ */
+const HALO = {
+  bigTopic: { blur: 16, color: "rgba(0, 0, 0, 0.45)" },
+  bigTime: { blur: 12, color: "rgba(0, 0, 0, 0.5)" },
+  smallTopic: { blur: 8, color: "rgba(0, 0, 0, 0.42)" },
+  smallTime: { blur: 7, color: "rgba(0, 0, 0, 0.45)" },
+};
+/**
+ * Extra empty space around the text so the halo is not clipped.
+ *
+ * The surface is always exactly as large as what it draws, so this padding
+ * is what pays for the halo around the glyphs. A wide halo reaches about
+ * three times its blur, so the padding follows it.
+ */
+const BIG_SHADOW_PADDING = 32;
+const SMALL_SHADOW_PADDING = 16;
 
 /** The mark that follows the clock while the timer is paused. */
 const PAUSE_MARK = "⏸";
@@ -103,9 +138,10 @@ const MENU_HOVER_COLOR = "rgba(255, 255, 255, 0.12)";
 /**
  * The background that appears under the pointer in the docked layout.
  *
- * It is only a hint, so it stays faint: the timer has to stay readable.
+ * It is only a hint, so it stays faint: the timer has to stay readable. A
+ * dark plate also helps the white text on a light background.
  */
-const HOVER_BACKGROUND = "rgba(255, 255, 255, 0.14)";
+const HOVER_BACKGROUND = "rgba(0, 0, 0, 0.14)";
 
 const PHASE_WORK = "work";
 const PHASE_BREAK = "break";
@@ -211,15 +247,35 @@ function wantsBigLayout() {
 /** The font of the topic line in the given layout. */
 function topicFont(big) {
   return big
-    ? `900 ${BIG_TOPIC_SIZE}px ${FONT_FAMILY}`
-    : `700 ${SMALL_TOPIC_SIZE}px ${FONT_FAMILY}`;
+    ? `${BIG_TOPIC_WEIGHT} ${BIG_TOPIC_SIZE}px ${FONT_FAMILY}`
+    : `${SMALL_TOPIC_WEIGHT} ${SMALL_TOPIC_SIZE}px ${FONT_FAMILY}`;
 }
 
 /** The font of the clock line in the given layout. */
 function timeFont(big) {
   return big
-    ? `900 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`
-    : `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
+    ? `${BIG_TIME_WEIGHT} ${BIG_TIME_SIZE}px ${FONT_FAMILY}`
+    : `${SMALL_TIME_WEIGHT} ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
+}
+
+/** The extra space the halo needs around the text of a layout. */
+function shadowPadding(big) {
+  return big ? BIG_SHADOW_PADDING : SMALL_SHADOW_PADDING;
+}
+
+/**
+ * Draw a text with a dark halo around it.
+ *
+ * The halo is symmetric and soft, so it separates the white glyph from a
+ * light background without cutting through the text underneath it.
+ */
+function drawText(text, x, y, halo, color) {
+  ctx.shadowColor = halo.color;
+  ctx.shadowBlur = halo.blur;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
 }
 
 /** The width of a text in the given font. */
@@ -276,12 +332,11 @@ function measureBlock(big, label) {
     }
   }
 
+  const padX = CONTENT_PADDING_X + shadowPadding(big);
+  const padY = CONTENT_PADDING_Y + shadowPadding(big);
   return {
-    width: Math.max(1, Math.ceil(contentWidth + CONTENT_PADDING_X * 2)),
-    height: Math.max(
-      1,
-      Math.ceil(contentHeight + CONTENT_PADDING_Y * 2 + extraHeight),
-    ),
+    width: Math.max(1, Math.ceil(contentWidth + padX * 2)),
+    height: Math.max(1, Math.ceil(contentHeight + padY * 2 + extraHeight)),
   };
 }
 
@@ -370,6 +425,8 @@ function draw() {
   const width = canvas.width;
   const height = canvas.height;
   ctx.clearRect(0, 0, width, height);
+  // The shadow belongs to the text only, not to the hover background.
+  ctx.shadowColor = "transparent";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
@@ -386,23 +443,25 @@ function draw() {
   if (big) {
     // The topic is huge and sits above the clock, the clock is the small
     // line below it. The block starts right below the top padding.
-    const top = CONTENT_PADDING_Y + Math.max(0, BIG_BLOCK_OFFSET_Y);
+    const top =
+      CONTENT_PADDING_Y + shadowPadding(true) + Math.max(0, BIG_BLOCK_OFFSET_Y);
     const topicY = top + BIG_TOPIC_SIZE / 2;
     const timeY =
       topicY + BIG_TOPIC_SIZE / 2 + BIG_STACK_GAP + BIG_TIME_SIZE / 2;
 
     ctx.font = topicFont(true);
-    ctx.fillText(label, width / 2, topicY);
+    drawText(label, width / 2, topicY, HALO.bigTopic, "#ffffff");
 
     ctx.font = timeFont(true);
-    ctx.fillText(time, width / 2, timeY);
+    drawText(time, width / 2, timeY, HALO.bigTime, "#ffffff");
 
     if (paused) {
-      ctx.fillStyle = "#ff5f6d";
-      ctx.fillText(
+      drawText(
         PAUSED_LABEL,
         width / 2,
         timeY + BIG_TIME_SIZE + BIG_STACK_GAP,
+        HALO.bigTime,
+        "#ff5f6d",
       );
     }
     return;
@@ -410,12 +469,13 @@ function draw() {
 
   // The docked block: two centered lines at the top edge of the screen.
   // The topic is on the first line, the clock below it.
-  const topicY = CONTENT_PADDING_Y + SMALL_TOPIC_SIZE / 2;
+  const topicY =
+    CONTENT_PADDING_Y + shadowPadding(false) + SMALL_TOPIC_SIZE / 2;
   const timeY =
     topicY + SMALL_TOPIC_SIZE / 2 + SMALL_STACK_GAP + SMALL_TIME_SIZE / 2;
 
   ctx.font = topicFont(false);
-  ctx.fillText(label, width / 2, topicY);
+  drawText(label, width / 2, topicY, HALO.smallTopic, "#ffffff");
 
   ctx.font = timeFont(false);
   if (paused) {
@@ -423,15 +483,22 @@ function draw() {
     const timeWidth = ctx.measureText(time).width;
     const pauseWidth = ctx.measureText(PAUSE_MARK).width;
     const groupWidth = timeWidth + PAUSE_MARK_GAP + pauseWidth;
-    ctx.fillText(time, width / 2 - groupWidth / 2 + timeWidth / 2, timeY);
-    ctx.fillStyle = "#ff5f6d";
-    ctx.fillText(
+    drawText(
+      time,
+      width / 2 - groupWidth / 2 + timeWidth / 2,
+      timeY,
+      HALO.smallTime,
+      "#ffffff",
+    );
+    drawText(
       PAUSE_MARK,
       width / 2 + groupWidth / 2 - pauseWidth / 2,
       timeY,
+      HALO.smallTime,
+      "#ff5f6d",
     );
   } else {
-    ctx.fillText(time, width / 2, timeY);
+    drawText(time, width / 2, timeY, HALO.smallTime, "#ffffff");
   }
 }
 
@@ -500,7 +567,7 @@ function tick() {
 
 /** The rows of the menu, in the order they are shown. */
 function menuItems() {
-  return [paused ? "继续" : "暂停", "重置本轮", "重置所有", "退出"];
+  return [paused ? "继续" : "暂停", "重置本轮", "跳过本轮", "退出"];
 }
 
 /** Do what the menu row asks for. */
@@ -515,7 +582,7 @@ function runMenuAction(index) {
       resetRound();
       break;
     case 2:
-      resetAll();
+      skipPhase();
       break;
     case 3:
       quit();
@@ -659,15 +726,13 @@ function resetRound() {
   draw();
 }
 
-/** Restart everything. */
-function resetAll() {
-  round = 0;
-  phase = PHASE_WORK;
-  paused = false;
-  finished = false;
-  clearTimeout(quitTimer);
-  remaining = tasks[0].work * 60;
-  bigTextUntil = Date.now() + BIG_TEXT_SECONDS * 1000;
+/** Skip the rest of the current phase. */
+function skipPhase() {
+  if (finished) {
+    return;
+  }
+  remaining = 0;
+  nextPhase();
   painted = "";
   draw();
 }

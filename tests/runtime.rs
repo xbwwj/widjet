@@ -123,6 +123,76 @@ fn a_translucent_fill_stays_translucent() {
     assert_eq!([red, green, blue], [alpha, alpha, alpha]);
 }
 
+/// The shadow properties start out with the values the browser uses.
+#[test]
+fn the_shadow_properties_have_the_browser_defaults() {
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        const ctx = canvas.getContext("2d");
+        const ok =
+          ctx.shadowColor === "rgba(0, 0, 0, 0)" &&
+          ctx.shadowBlur === 0 &&
+          ctx.shadowOffsetX === 0 &&
+          ctx.shadowOffsetY === 0;
+        process.exit(ok ? 0 : 1);
+    "##;
+
+    assert_eq!(run(script, Vec::new()), 0);
+}
+
+/// A value the canvas cannot use is ignored, the old one stays.
+#[test]
+fn invalid_shadow_values_are_ignored() {
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        const ctx = canvas.getContext("2d");
+        ctx.shadowBlur = -4;
+        ctx.shadowOffsetX = Number.NaN;
+        ctx.shadowColor = "not a color";
+        const ok =
+          ctx.shadowBlur === 0 &&
+          ctx.shadowOffsetX === 0 &&
+          ctx.shadowColor === "rgba(0, 0, 0, 0)";
+        process.exit(ok ? 0 : 1);
+    "##;
+
+    assert_eq!(run(script, Vec::new()), 0);
+}
+
+/// A shadow is painted behind the shape that casts it.
+#[test]
+fn a_shadow_is_painted_behind_the_shape() {
+    let platform = MockPlatform::new();
+    let handle = platform.handle();
+
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        canvas.width = 100;
+        canvas.height = 100;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ff0000";
+        ctx.shadowColor = "rgba(0, 0, 0, 1)";
+        ctx.shadowOffsetX = 20;
+        ctx.shadowOffsetY = 0;
+        ctx.fillRect(10, 10, 20, 20);
+        setTimeout(() => process.exit(0), 100);
+    "##;
+
+    let code = ScriptThread::new(platform)
+        .run(script, Vec::new())
+        .expect("the script thread failed");
+
+    assert_eq!(code, 0);
+
+    let presented = handle.presented();
+    assert!(!presented.is_empty(), "the canvas was never presented");
+    let (_, snapshot) = &presented[0];
+    // The shape keeps its own colour.
+    assert_eq!(snapshot.pixel(15, 15), Some([255, 0, 0, 255]));
+    // The shadow sits behind it, shifted to the right.
+    assert_eq!(snapshot.pixel(35, 15), Some([0, 0, 0, 255]));
+}
+
 #[test]
 fn a_pointer_event_reaches_the_listener() {
     let script = r##"
@@ -741,3 +811,73 @@ fn a_widget_enter_also_reports_pointer_over() {
 
     assert_eq!(code, 41);
 }
+
+/// A shadow puts a dark border around the glyphs it belongs to.
+///
+/// This is what keeps white text readable on a white background: the dark
+/// halo is invisible on a dark one, but it defines the letter shape on a
+/// light one.
+#[test]
+fn a_shadow_darkens_the_area_around_the_glyphs() {
+    let platform = MockPlatform::new();
+    let handle = platform.handle();
+
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        canvas.width = 120;
+        canvas.height = 80;
+        const ctx = canvas.getContext("2d");
+        ctx.font = "700 40px sans-serif";
+        ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+        ctx.shadowBlur = 4;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.strokeText("H", 20, 55);
+        ctx.shadowColor = "transparent";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText("H", 20, 55);
+        setTimeout(() => process.exit(0), 100);
+    "##;
+
+    let code = ScriptThread::new(platform)
+        .run(script, Vec::new())
+        .expect("the script thread failed");
+
+    assert_eq!(code, 0);
+
+    let presented = handle.presented();
+    assert!(!presented.is_empty(), "the canvas was never presented");
+    let (_, snapshot) = &presented[0];
+
+    let mut white = 0usize;
+    let mut dark = 0usize;
+    for y in 0..snapshot.size.height {
+        for x in 0..snapshot.size.width {
+            let Some([red, green, blue, alpha]) = snapshot.pixel(x, y) else {
+                continue;
+            };
+            if alpha == 0 {
+                continue;
+            }
+            if red == 255 && green == 255 && blue == 255 {
+                white += 1;
+            }
+            // The halo and the outline are black, so their premultiplied
+            // channels are zero.
+            if red == 0 && green == 0 && blue == 0 {
+                dark += 1;
+            }
+        }
+    }
+
+    assert!(white > 0, "the glyph was not painted");
+    assert!(dark > 0, "there is no dark halo around the glyph");
+}
+
+
+
+
+
+
+
+
