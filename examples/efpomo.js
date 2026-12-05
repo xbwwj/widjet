@@ -7,12 +7,19 @@
 //     on the screen,
 //   * a work round starts with the huge text and then shrinks into a small
 //     line that is docked to the top edge of the screen,
+//   * the docked line can be dragged with the left mouse button to another
+//     place on the screen,
 //   * the right mouse button opens a menu with the usual commands, drawn
 //     by the script itself, so the row under the pointer can be marked.
 //
 // The surface is always exactly as large as the text it draws: it never
 // stretches over the screen, so it neither covers the windows underneath
 // nor takes the clicks that belong to them.
+//
+// The docked line is the only part that moves. The layer shell places a
+// surface relative to the edges of an output and knows nothing about a
+// place on the screen, so the script places the line itself and asks the
+// compositor for the width of the output to center it.
 //
 // Every number below is a constant, so the timings, sizes and positions can
 // be tweaked without touching the logic.
@@ -227,6 +234,29 @@ let menuPopup = null;
 /** The menu row under the pointer, -1 when there is none. */
 let menuHoverIndex = -1;
 
+/**
+ * The width of the output the widget lives on.
+ *
+ * The layer shell places a surface relative to the edges of an output and
+ * knows nothing about a place on the screen, so the script has to place
+ * the docked line itself. The width is needed to center it, and it is
+ * asked of the compositor at startup.
+ */
+let outputWidth = 0;
+/** The height of the output the widget lives on. */
+let outputHeight = 0;
+/** Whether the output size is known and the widget may be drawn. */
+let ready = false;
+/** The place of the docked line inside the output, in pixels. */
+let docked = { x: 0, y: 0 };
+/** Whether the pointer has placed the docked line itself. */
+let dockedPlaced = false;
+/** Whether the pointer is dragging the docked line right now. */
+let dragging = false;
+/** The point of the docked line the pointer grabbed. */
+let grabX = 0;
+let grabY = 0;
+
 // ---------------------------------------------------------------------------
 // Layout
 // ---------------------------------------------------------------------------
@@ -351,20 +381,86 @@ function blockSize(big, label) {
 }
 
 /**
+ * Ask the compositor for the size of the output.
+ *
+ * A surface without a width or a height is stretched over the whole output,
+ * so the size the compositor answers with is the size of the output.
+ */
+function probeOutputSize() {
+  canvas.anchor =
+    WidgetAnchor.LEFT |
+    WidgetAnchor.RIGHT |
+    WidgetAnchor.TOP |
+    WidgetAnchor.BOTTOM;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/**
+ * The place of a line in the middle of the output.
+ *
+ * The compositor centers a surface that is anchored to the top edge only,
+ * but the docked line needs an explicit place to be draggable, so the
+ * script centers it by itself. An output of an unknown width leaves the
+ * line at the left edge.
+ */
+function centeredX(width) {
+  if (outputWidth <= 0) {
+    return 0;
+  }
+  return Math.round((outputWidth - width) / 2);
+}
+
+/**
+ * Keep the docked line inside the output.
+ *
+ * The layer shell places the line relative to the edges of the output, so a
+ * line outside of it would be off the screen and out of reach.
+ */
+function clampDocked(width, height) {
+  if (outputWidth > 0) {
+    const maxX = Math.max(0, outputWidth - width);
+    docked.x = Math.min(Math.max(docked.x, 0), maxX);
+  }
+  if (outputHeight > 0) {
+    const maxY = Math.max(0, outputHeight - height);
+    docked.y = Math.min(Math.max(docked.y, 0), maxY);
+  }
+}
+
+/**
  * Apply the layout to the surface.
  *
  * The surface is never stretched: both dimensions are always given, so the
- * layer shell keeps it at the size of the text. Without a horizontal anchor
- * the compositor centers it; the docked line is anchored to the top edge,
- * which still centers it horizontally.
+ * layer shell keeps it at the size of the text. The huge block is centered
+ * by the compositor, which needs no anchor at all. The docked line has an
+ * explicit place instead, because that is the only way to move it.
  */
 function applyLayout(big, width, height) {
+  if (big !== layoutBig) {
+    // The layout changed, so the huge block took the place of the docked
+    // line: a drag is over.
+    dragging = false;
+  }
   layoutBig = big;
-  canvas.anchor = big ? 0 : WidgetAnchor.TOP;
-  canvas.marginTop = 0;
-  canvas.marginBottom = 0;
-  canvas.marginLeft = 0;
-  canvas.marginRight = 0;
+  if (big) {
+    canvas.anchor = 0;
+    canvas.marginTop = 0;
+    canvas.marginBottom = 0;
+    canvas.marginLeft = 0;
+    canvas.marginRight = 0;
+  } else {
+    if (!dockedPlaced) {
+      // The pointer has not placed the line yet, so it stays in the middle
+      // of the output.
+      docked.x = centeredX(width);
+    }
+    canvas.anchor = WidgetAnchor.TOP | WidgetAnchor.LEFT;
+    canvas.marginLeft = docked.x;
+    canvas.marginTop = docked.y;
+    canvas.marginRight = 0;
+    canvas.marginBottom = 0;
+  }
   if (width !== appliedWidth) {
     canvas.width = width;
     appliedWidth = width;
@@ -396,6 +492,11 @@ function formatTime(seconds) {
 
 /** Draw the current state. */
 function draw() {
+  if (!ready) {
+    // The widget waits for the width of the output: the docked line is
+    // placed by the script, so it cannot be drawn before that.
+    return;
+  }
   const big = wantsBigLayout();
   const time = formatTime(remaining);
   const label = finished
@@ -744,6 +845,10 @@ function quit() {
 }
 
 canvas.addEventListener("contextmenu", (event) => {
+  if (dragging) {
+    // The menu would open on a line that is being moved.
+    return;
+  }
   openMenu(event.x, event.y);
 });
 
@@ -759,7 +864,13 @@ canvas.addEventListener("pointerenter", () => {
   draw();
 });
 
-canvas.addEventListener("pointerleave", () => {
+canvas.addEventListener("pointerleave", (event) => {
+  // While a button is held the compositor keeps sending moves to the
+  // surface, so the drag goes on. A leave without a button means that the
+  // pointer really left the line.
+  if (event.buttons === 0) {
+    dragging = false;
+  }
   if (!hovered) {
     return;
   }
@@ -769,15 +880,71 @@ canvas.addEventListener("pointerleave", () => {
 });
 
 // The compositor decides the size of the surface, so paint again when it
-// changes.
-canvas.addEventListener("resize", () => {
+// changes. The first answer is the size of the output: the probe asks for
+// a surface without a size, and the compositor stretches it over the whole
+// output.
+canvas.addEventListener("resize", (event) => {
+  if (!ready) {
+    outputWidth = event.width > 1 ? event.width : 0;
+    outputHeight = event.height > 1 ? event.height : 0;
+    ready = true;
+  }
   painted = "";
   draw();
+});
+
+// ---------------------------------------------------------------------------
+// The drag
+// ---------------------------------------------------------------------------
+
+// The docked line is dragged with the left mouse button. The huge block is
+// not draggable: it belongs to the middle of the screen.
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) {
+    return;
+  }
+  // A new press ends an old drag: the pointer may have left the surface
+  // while the button was held, and the runtime drops the pointer then.
+  dragging = false;
+  if (layoutBig) {
+    return;
+  }
+  dragging = true;
+  grabX = event.x;
+  grabY = event.y;
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (!dragging) {
+    return;
+  }
+  // The pointer coordinates are relative to the surface, and the surface
+  // follows the pointer, so the place of the surface is the local
+  // coordinate plus the margin the surface is at. The compositor applies
+  // the margin of the last move before it sends the next one, so the
+  // margin on screen is the one of the last move.
+  docked.x = event.x + canvas.marginLeft - grabX;
+  docked.y = event.y + canvas.marginTop - grabY;
+  clampDocked(canvas.width, canvas.height);
+  canvas.marginLeft = docked.x;
+  canvas.marginTop = docked.y;
+  dockedPlaced = true;
+  // The place travels with a new frame, so the surface has to be painted
+  // again to move.
+  painted = "";
+  draw();
+});
+
+canvas.addEventListener("pointerup", () => {
+  dragging = false;
 });
 
 // ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
 
+// The size of the output comes first: the docked line is placed by the
+// script itself, so it cannot be drawn before that.
+probeOutputSize();
 draw();
 setInterval(tick, TICK_MS);

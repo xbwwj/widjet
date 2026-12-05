@@ -317,6 +317,14 @@ impl WlWindow {
         );
         self.width = spec.width;
         self.height = spec.height;
+        // A popup is placed relative to the anchor and the margins of the
+        // widget it belongs to, so they have to be remembered here: a widget
+        // that moved after it was created would leave its popup behind.
+        self.anchor = spec.anchor;
+        self.margin_top = spec.margin_top;
+        self.margin_right = spec.margin_right;
+        self.margin_bottom = spec.margin_bottom;
+        self.margin_left = spec.margin_left;
     }
 }
 
@@ -574,7 +582,12 @@ impl WaylandState {
             width: spec.width,
             height: spec.height,
             anchor: parent.anchor,
-            exclusive_zone: 0,
+            // A popup reserves no space: it is a menu that is gone as soon
+            // as it is closed. A negative exclusive zone also keeps it at
+            // the place of the click: a zone of zero would let the
+            // compositor move it away from the exclusive zone of the
+            // surfaces around it.
+            exclusive_zone: -1,
             margin_top: parent.margin_top,
             margin_right: parent.margin_right,
             margin_bottom: parent.margin_bottom,
@@ -907,7 +920,6 @@ impl WaylandState {
             warn!("widget {id} cannot be updated, it has no surface");
             return;
         };
-        window.anchor = spec.anchor;
         let current = window.pending_spec.unwrap_or(window.sent);
         if !needs_geometry_request(&current, spec) {
             return;
