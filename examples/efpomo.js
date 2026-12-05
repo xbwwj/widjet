@@ -253,9 +253,6 @@ let docked = { x: 0, y: 0 };
 let dockedPlaced = false;
 /** Whether the pointer is dragging the docked line right now. */
 let dragging = false;
-/** The point of the docked line the pointer grabbed. */
-let grabX = 0;
-let grabY = 0;
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -910,21 +907,18 @@ canvas.addEventListener("pointerdown", (event) => {
     return;
   }
   dragging = true;
-  grabX = event.x;
-  grabY = event.y;
 });
 
 canvas.addEventListener("pointermove", (event) => {
   if (!dragging) {
     return;
   }
-  // The pointer coordinates are relative to the surface, and the surface
-  // follows the pointer, so the place of the surface is the local
-  // coordinate plus the margin the surface is at. The compositor applies
-  // the margin of the last move before it sends the next one, so the
-  // margin on screen is the one of the last move.
-  docked.x = event.x + canvas.marginLeft - grabX;
-  docked.y = event.y + canvas.marginTop - grabY;
+  // The movement of the pointer does not depend on where the line is, so
+  // the line follows the pointer exactly, no matter how far the compositor
+  // has moved it already. The surface local coordinates would not do: they
+  // move with the line, so a place built from them drifts.
+  docked.x = Math.round(docked.x + event.movementX);
+  docked.y = Math.round(docked.y + event.movementY);
   clampDocked(canvas.width, canvas.height);
   canvas.marginLeft = docked.x;
   canvas.marginTop = docked.y;
