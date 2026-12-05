@@ -13,9 +13,13 @@ use memmap2::{MmapMut, MmapOptions};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     },
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, Layer, ZwlrLayerShellV1},
@@ -77,6 +81,27 @@ pub struct WaylandState {
     pub wlr_layer_shell: Option<ZwlrLayerShellV1>,
     pub wl_seat: Option<wl_seat::WlSeat>,
     pub wl_pointer: Option<wl_pointer::WlPointer>,
+    /// The relative pointer manager of the compositor.
+    relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    /// The relative pointer of the seat.
+    ///
+    /// A relative pointer reports how far the pointer moved, in a frame that
+    /// does not depend on any surface. That is what a drag has to be built
+    /// from: the coordinates of a `wl_pointer` event are local to a surface
+    /// that the drag itself moves.
+    relative_pointer: Option<ZwpRelativePointerV1>,
+    /// The movement the relative pointer reported since the last pointer
+    /// event was pushed.
+    movement_x: f64,
+    movement_y: f64,
+    /// The outputs of the compositor.
+    ///
+    /// The layer shell places a surface relative to the edges of an output,
+    /// so the size of the output is what turns the anchor and the margins
+    /// of a surface into a place on the screen.
+    outputs: Vec<OutputInfo>,
+    /// The output objects, kept alive for as long as the compositor lives.
+    output_resources: Vec<wl_output::WlOutput>,
     windows: HashMap<WidgetId, WlWindow>,
     pointer_focus: Option<WidgetId>,
     pointer_pressed: Option<WidgetId>,
@@ -133,6 +158,44 @@ fn trace_commit(
 #[derive(Clone, Copy, Debug)]
 struct FrameRequest {
     widget: WidgetId,
+}
+
+/// What the runtime knows about one output.
+///
+/// The size of an output is the size of its surface area in logical pixels,
+/// which is what the margins of the layer shell are counted in.
+#[derive(Clone, Copy, Debug, Default)]
+struct OutputInfo {
+    /// The position of the output in the global compositor space.
+    x: i32,
+    y: i32,
+    /// The size of the current mode in physical pixels.
+    mode_width: i32,
+    mode_height: i32,
+    /// The scale factor of the output.
+    scale: i32,
+    /// The width of the output in logical pixels.
+    width: i32,
+    /// The height of the output in logical pixels.
+    height: i32,
+    /// Whether the compositor has told the size of the output.
+    known: bool,
+}
+
+impl OutputInfo {
+    /// The logical size of the output.
+    ///
+    /// The mode of an output counts physical pixels, while the margins of
+    /// the layer shell count logical ones, so the scale is the divisor.
+    fn update_size(&mut self) {
+        if self.mode_width <= 0 || self.mode_height <= 0 {
+            return;
+        }
+        let scale = if self.scale > 0 { self.scale } else { 1 };
+        self.width = self.mode_width / scale;
+        self.height = self.mode_height / scale;
+        self.known = true;
+    }
 }
 
 struct WlWindow {
@@ -335,6 +398,41 @@ impl WlWindow {
 /// event.
 fn needs_geometry_request(sent: &WidgetSpec, next: &WidgetSpec) -> bool {
     sent != next
+}
+
+/// The place of a surface inside its output.
+///
+/// The layer shell places a surface relative to the edges of the output: an
+/// anchored edge puts the surface at the margin of that edge, an edge the
+/// surface is not anchored to puts it against the opposite edge or in the
+/// middle of the output.
+#[allow(clippy::too_many_arguments)]
+fn origin_in_output(
+    anchor: u32,
+    margin_left: i32,
+    margin_right: i32,
+    margin_top: i32,
+    margin_bottom: i32,
+    width: f64,
+    height: f64,
+    output_width: f64,
+    output_height: f64,
+) -> (f64, f64) {
+    let x = if anchor & ANCHOR_LEFT != 0 {
+        margin_left as f64
+    } else if anchor & ANCHOR_RIGHT != 0 {
+        output_width - margin_right as f64 - width
+    } else {
+        (output_width - width) / 2.0
+    };
+    let y = if anchor & ANCHOR_TOP != 0 {
+        margin_top as f64
+    } else if anchor & ANCHOR_BOTTOM != 0 {
+        output_height - margin_bottom as f64 - height
+    } else {
+        (output_height - height) / 2.0
+    };
+    (x, y)
 }
 
 /// The kind of surface a pointer event belongs to.
@@ -541,6 +639,12 @@ impl WaylandState {
             wlr_layer_shell: None,
             wl_seat: None,
             wl_pointer: None,
+            relative_pointer_manager: None,
+            relative_pointer: None,
+            movement_x: 0.0,
+            movement_y: 0.0,
+            outputs: Vec::new(),
+            output_resources: Vec::new(),
             windows: HashMap::new(),
             pointer_focus: None,
             pointer_pressed: None,
@@ -664,7 +768,125 @@ impl WaylandState {
     }
 
     fn take_events(&mut self) -> Vec<PlatformEvent> {
+        self.flush_movement();
         self.events.drain(..).collect()
+    }
+
+    /// The movement the relative pointer reported since the last event.
+    ///
+    /// The movement is consumed here: every pointer event carries the
+    /// movement that happened before it, exactly once.
+    fn take_movement(&mut self) -> (f64, f64) {
+        let movement = (self.movement_x, self.movement_y);
+        self.movement_x = 0.0;
+        self.movement_y = 0.0;
+        movement
+    }
+
+    /// Report the movement that no pointer event carried yet.
+    ///
+    /// A relative pointer keeps reporting while a button is held, even when
+    /// the pointer is no longer over the surface that was grabbed, so a drag
+    /// must not lose the movement that arrived without a `wl_pointer` event.
+    fn flush_movement(&mut self) {
+        if self.movement_x == 0.0 && self.movement_y == 0.0 {
+            return;
+        }
+        let target = self.router.target(self.pointer_focus);
+        match target {
+            PointerTarget::Popup(popup_id) if self.router.popup_pressed() => {
+                let (x, y) = self.router.position(target);
+                self.push_popup_pointer(popup_id, PointerKind::Move, x, y, 0, self.pointer_buttons);
+            }
+            PointerTarget::Widget(widget_id) if self.pointer_pressed == Some(widget_id) => {
+                let (x, y) = self.router.position(target);
+                self.push_pointer(widget_id, PointerKind::Move, x, y, 0, self.pointer_buttons);
+            }
+            _ => {
+                // Nobody is dragging, so the movement is not interesting.
+                self.take_movement();
+            }
+        }
+    }
+
+    /// The place of a surface inside one output.
+    ///
+    /// The geometry that was sent decides the place, and the size the
+    /// compositor configured decides how much room the surface takes there.
+    fn origin_in(&self, window: &WlWindow, output: &OutputInfo) -> (f64, f64) {
+        origin_in_output(
+            window.anchor,
+            window.margin_left,
+            window.margin_right,
+            window.margin_top,
+            window.margin_bottom,
+            window.width as f64,
+            window.height as f64,
+            output.width as f64,
+            output.height as f64,
+        )
+    }
+
+    /// The output a surface lives on.
+    ///
+    /// The compositor assigns a layer surface to an output, but it does not
+    /// tell the client which one. The surface is placed inside the output it
+    /// was assigned to, so the output that holds the surface is the one it
+    /// belongs to: the one with the largest overlap.
+    fn output_for(&self, window: &WlWindow) -> Option<&OutputInfo> {
+        let mut best: Option<(i64, &OutputInfo)> = None;
+        for output in self.outputs.iter().filter(|output| output.known) {
+            let (x, y) = self.origin_in(window, output);
+            let left = x.max(0.0);
+            let top = y.max(0.0);
+            let right = (x + window.width as f64).min(output.width as f64);
+            let bottom = (y + window.height as f64).min(output.height as f64);
+            let area = ((right - left).max(0.0) * (bottom - top).max(0.0)) as i64;
+            if best.is_none_or(|(best_area, _)| area > best_area) {
+                best = Some((area, output));
+            }
+        }
+        best.map(|(_, output)| output)
+    }
+
+    /// The place of a surface inside its output.
+    ///
+    /// The margins of the layer shell are counted from the edges of the
+    /// output, so the place of the surface is what a script needs to know
+    /// where the surface really is.
+    fn surface_origin(&self, window: &WlWindow) -> (f64, f64) {
+        let (output_width, output_height) = match self.output_for(window) {
+            Some(output) => (output.width as f64, output.height as f64),
+            None => (0.0, 0.0),
+        };
+        origin_in_output(
+            window.anchor,
+            window.margin_left,
+            window.margin_right,
+            window.margin_top,
+            window.margin_bottom,
+            window.width as f64,
+            window.height as f64,
+            output_width,
+            output_height,
+        )
+    }
+
+    /// The position of the pointer in the frame of the output.
+    ///
+    /// The coordinates of a pointer event are local to the surface, so they
+    /// change whenever the surface moves. A script that moves a surface
+    /// needs the position of the pointer in a frame that stays put, so the
+    /// runtime adds the place of the surface to the local coordinates.
+    ///
+    /// The place is the geometry that was sent, so it can be one commit
+    /// ahead of the surface on screen. A script that drags a surface must
+    /// not build the place of the surface from this pair: the movement of
+    /// the pointer (`movementX` / `movementY`) does not depend on where the
+    /// surface is, so a drag is built from that instead.
+    fn absolute_position(&self, window: &WlWindow, x: f64, y: f64) -> (f64, f64) {
+        let (origin_x, origin_y) = self.surface_origin(window);
+        (origin_x + x, origin_y + y)
     }
 
     fn push_pointer(
@@ -676,11 +898,23 @@ impl WaylandState {
         button: u32,
         buttons: u32,
     ) {
+        let (absolute_x, absolute_y) = match self.windows.get(&widget_id) {
+            Some(window) => self.absolute_position(window, x, y),
+            None => (x, y),
+        };
+        let (movement_x, movement_y) = self.take_movement();
+        debug!(
+            "pointer {kind:?} widget {widget_id} local {x},{y} absolute {absolute_x},{absolute_y} movement {movement_x},{movement_y}"
+        );
         self.events.push_back(PlatformEvent::Pointer {
             widget_id,
             kind,
             x,
             y,
+            absolute_x,
+            absolute_y,
+            movement_x,
+            movement_y,
             button,
             buttons,
         });
@@ -696,11 +930,20 @@ impl WaylandState {
         button: u32,
         buttons: u32,
     ) {
+        let (absolute_x, absolute_y) = match self.windows.get(&popup_id) {
+            Some(window) => self.absolute_position(window, x, y),
+            None => (x, y),
+        };
+        let (movement_x, movement_y) = self.take_movement();
         self.events.push_back(PlatformEvent::PopupPointer {
             popup_id,
             kind,
             x,
             y,
+            absolute_x,
+            absolute_y,
+            movement_x,
+            movement_y,
             button,
             buttons,
         });
@@ -1157,6 +1400,60 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 state.wlr_layer_shell = Some(registry.bind(name, version.min(5), qh, ()))
             }
             "wl_seat" => state.wl_seat = Some(registry.bind(name, version.min(7), qh, ())),
+            "zwp_relative_pointer_manager_v1" => {
+                debug!("the compositor offers relative pointer motion");
+                state.relative_pointer_manager = Some(registry.bind(name, version.min(1), qh, ()))
+            }
+            "wl_output" => {
+                // The index of the output is the data of the resource, so
+                // the events of an output find their place in the list.
+                let index = state.outputs.len() as u32;
+                state.outputs.push(OutputInfo::default());
+                let output = registry.bind(name, version.min(2), qh, index);
+                state.output_resources.push(output);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        index: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(*index as usize) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                // The position of the output in the global compositor space.
+                output.x = x;
+                output.y = y;
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                // Only the current mode describes the size of the output.
+                if let WEnum::Value(flags) = flags
+                    && flags.contains(wl_output::Mode::Current)
+                {
+                    output.mode_width = width;
+                    output.mode_height = height;
+                    output.update_size();
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                output.scale = factor;
+                output.update_size();
+            }
             _ => {}
         }
     }
@@ -1266,6 +1563,7 @@ impl Dispatch<wl_surface::WlSurface, WidgetId> for WaylandState {
 
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
 
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
     fn event(
@@ -1285,10 +1583,37 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
 
         if capabilities.contains(wl_seat::Capability::Pointer) {
             if state.wl_pointer.is_none() {
-                state.wl_pointer = Some(seat.get_pointer(qh, ()));
+                let pointer = seat.get_pointer(qh, ());
+                // The relative pointer belongs to the pointer of the seat.
+                if let Some(manager) = &state.relative_pointer_manager {
+                    state.relative_pointer = Some(manager.get_relative_pointer(&pointer, qh, ()));
+                    debug!("the relative pointer of the seat is ready");
+                }
+                state.wl_pointer = Some(pointer);
             }
         } else if let Some(pointer) = state.wl_pointer.take() {
+            if let Some(relative_pointer) = state.relative_pointer.take() {
+                relative_pointer.destroy();
+            }
             pointer.release();
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            // The movement is accumulated, so a frame that carries several
+            // relative motions still reports the whole movement once.
+            state.movement_x += dx;
+            state.movement_y += dy;
         }
     }
 }
@@ -1547,8 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_size_is_requested_from_the_compositor() {
-        let sent = spec(100, 100, ANCHOR_TOP);
+    fn a_new_size_is_requested_from_the_compositor() {        let sent = spec(100, 100, ANCHOR_TOP);
         assert!(needs_geometry_request(&sent, &spec(200, 100, ANCHOR_TOP)));
     }
 
@@ -1562,6 +1886,62 @@ mod tests {
     fn an_unchanged_configuration_is_not_requested_again() {
         let sent = spec(100, 100, ANCHOR_TOP);
         assert!(!needs_geometry_request(&sent, &spec(100, 100, ANCHOR_TOP)));
+    }
+
+    #[test]
+    fn an_anchored_surface_sits_at_its_margin() {
+        let (x, y) = origin_in_output(
+            ANCHOR_TOP | ANCHOR_LEFT,
+            30,
+            0,
+            40,
+            0,
+            100.0,
+            50.0,
+            1920.0,
+            1080.0,
+        );
+        assert_eq!((x, y), (30.0, 40.0));
+    }
+
+    #[test]
+    fn an_opposite_anchor_counts_from_the_other_edge() {
+        let (x, y) = origin_in_output(
+            ANCHOR_BOTTOM | ANCHOR_RIGHT,
+            0,
+            30,
+            0,
+            40,
+            100.0,
+            50.0,
+            1920.0,
+            1080.0,
+        );
+        assert_eq!((x, y), (1920.0 - 30.0 - 100.0, 1080.0 - 40.0 - 50.0));
+    }
+
+    #[test]
+    fn a_surface_without_an_anchor_is_centered() {
+        let (x, y) = origin_in_output(0, 0, 0, 0, 0, 100.0, 50.0, 1920.0, 1080.0);
+        assert_eq!((x, y), ((1920.0 - 100.0) / 2.0, (1080.0 - 50.0) / 2.0));
+    }
+
+    #[test]
+    fn a_stretched_surface_starts_at_its_margin() {
+        // A surface with a zero dimension is stretched between both
+        // opposite edges, so it starts at the margin of the first edge.
+        let (x, y) = origin_in_output(
+            ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT,
+            10,
+            20,
+            5,
+            0,
+            1890.0,
+            50.0,
+            1920.0,
+            1080.0,
+        );
+        assert_eq!((x, y), (10.0, 5.0));
     }
 
     #[test]

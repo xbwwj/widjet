@@ -47,6 +47,12 @@ pub enum Message {
         kind: PointerKind,
         x: f64,
         y: f64,
+        /// The position of the pointer in the frame of the output.
+        absolute_x: f64,
+        absolute_y: f64,
+        /// How far the pointer moved since the last pointer event.
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
     },

@@ -214,6 +214,10 @@ fn a_pointer_event_reaches_the_listener() {
                 kind: PointerKind::Down,
                 x: 12.0,
                 y: 34.0,
+                absolute_x: 12.0,
+                absolute_y: 34.0,
+                movement_x: 0.0,
+                movement_y: 0.0,
                 button: 0,
                 buttons: 1,
             },
@@ -221,6 +225,81 @@ fn a_pointer_event_reaches_the_listener() {
     );
 
     assert_eq!(code, 12 * 1000 + 34);
+}
+
+#[test]
+fn the_absolute_position_reaches_the_listener() {
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        canvas.width = 100;
+        canvas.height = 100;
+        canvas.getContext("2d");
+        canvas.addEventListener("pointermove", (event) => {
+            // The absolute pair is what a drag has to be built from: the
+            // local pair moves with the surface.
+            const ok = event.x === 10 && event.y === 20 &&
+                event.absoluteX === 310 && event.absoluteY === 420;
+            process.exit(ok ? 0 : 1);
+        });
+    "##;
+
+    let code = run_with_events(
+        script,
+        vec![(
+            Duration::from_millis(50),
+            PlatformEvent::Pointer {
+                widget_id: 1,
+                kind: PointerKind::Move,
+                x: 10.0,
+                y: 20.0,
+                absolute_x: 310.0,
+                absolute_y: 420.0,
+                movement_x: 0.0,
+                movement_y: 0.0,
+                button: 0,
+                buttons: 0,
+            },
+        )],
+    );
+
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn the_movement_reaches_the_listener() {
+    let script = r##"
+        const canvas = new WidgetCanvas();
+        canvas.width = 100;
+        canvas.height = 100;
+        canvas.getContext("2d");
+        canvas.addEventListener("pointermove", (event) => {
+            // A drag adds the movement to the place of the surface: the
+            // movement does not depend on where the surface is.
+            const ok = event.movementX === 3 && event.movementY === -4;
+            process.exit(ok ? 0 : 1);
+        });
+    "##;
+
+    let code = run_with_events(
+        script,
+        vec![(
+            Duration::from_millis(50),
+            PlatformEvent::Pointer {
+                widget_id: 1,
+                kind: PointerKind::Move,
+                x: 10.0,
+                y: 20.0,
+                absolute_x: 310.0,
+                absolute_y: 420.0,
+                movement_x: 3.0,
+                movement_y: -4.0,
+                button: 0,
+                buttons: 1,
+            },
+        )],
+    );
+
+    assert_eq!(code, 0);
 }
 
 #[test]
@@ -242,6 +321,10 @@ fn the_on_handler_runs_as_well() {
                 kind: PointerKind::Click,
                 x: 1.0,
                 y: 2.0,
+                absolute_x: 1.0,
+                absolute_y: 2.0,
+                movement_x: 0.0,
+                movement_y: 0.0,
                 button: 2,
                 buttons: 0,
             },
@@ -465,6 +548,10 @@ fn a_listener_may_destroy_its_widget_and_exit() {
                 kind: PointerKind::Down,
                 x: 1.0,
                 y: 1.0,
+                absolute_x: 1.0,
+                absolute_y: 1.0,
+                movement_x: 0.0,
+                movement_y: 0.0,
                 button: 0,
                 buttons: 1,
             },
@@ -515,6 +602,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Enter,
                     x: 5.0,
                     y: 6.0,
+                    absolute_x: 5.0,
+                    absolute_y: 6.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -526,6 +617,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Move,
                     x: 7.0,
                     y: 8.0,
+                    absolute_x: 7.0,
+                    absolute_y: 8.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -537,6 +632,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Down,
                     x: 7.0,
                     y: 8.0,
+                    absolute_x: 7.0,
+                    absolute_y: 8.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 1,
                 },
@@ -548,6 +647,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Up,
                     x: 7.0,
                     y: 8.0,
+                    absolute_x: 7.0,
+                    absolute_y: 8.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -559,6 +662,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Click,
                     x: 7.0,
                     y: 8.0,
+                    absolute_x: 7.0,
+                    absolute_y: 8.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -570,6 +677,10 @@ fn popup_pointer_events_reach_the_popup() {
                     kind: PointerKind::Leave,
                     x: 9.0,
                     y: 3.0,
+                    absolute_x: 9.0,
+                    absolute_y: 3.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -607,6 +718,10 @@ fn a_widget_pointer_reaches_the_widget_while_a_popup_is_open() {
                 kind: PointerKind::Down,
                 x: 3.0,
                 y: 4.0,
+                absolute_x: 3.0,
+                absolute_y: 4.0,
+                movement_x: 0.0,
+                movement_y: 0.0,
                 button: 0,
                 buttons: 1,
             },
@@ -638,6 +753,10 @@ fn late_popup_pointer() -> (Duration, PlatformEvent) {
             kind: PointerKind::Move,
             x: 1.0,
             y: 2.0,
+            absolute_x: 1.0,
+            absolute_y: 2.0,
+            movement_x: 0.0,
+            movement_y: 0.0,
             button: 0,
             buttons: 0,
         },
@@ -791,6 +910,10 @@ fn a_widget_enter_also_reports_pointer_over() {
                     kind: PointerKind::Enter,
                     x: 1.0,
                     y: 1.0,
+                    absolute_x: 1.0,
+                    absolute_y: 1.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },
@@ -802,6 +925,10 @@ fn a_widget_enter_also_reports_pointer_over() {
                     kind: PointerKind::Leave,
                     x: 1.0,
                     y: 1.0,
+                    absolute_x: 1.0,
+                    absolute_y: 1.0,
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                     button: 0,
                     buttons: 0,
                 },

@@ -38,6 +38,19 @@ pub enum PlatformEvent {
         kind: PointerKind,
         x: f64,
         y: f64,
+        /// The position of the pointer in the frame of the output.
+        ///
+        /// The local coordinates move with the surface, so a script that
+        /// moves the surface needs a frame that stays put.
+        absolute_x: f64,
+        absolute_y: f64,
+        /// How far the pointer moved since the last pointer event.
+        ///
+        /// The movement comes from the relative pointer, so it does not
+        /// depend on where the surface is: this is what a drag is built
+        /// from.
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
     },
@@ -59,6 +72,12 @@ pub enum PlatformEvent {
         kind: PointerKind,
         x: f64,
         y: f64,
+        /// The position of the pointer in the frame of the output.
+        absolute_x: f64,
+        absolute_y: f64,
+        /// How far the pointer moved since the last pointer event.
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
     },

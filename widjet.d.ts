@@ -116,6 +116,27 @@ declare class WidgetEvent {
   readonly clientX: number;
   readonly clientY: number;
 
+  /**
+   * The pointer position in the frame of the output.
+   *
+   * The origin is the top left corner of the output the surface lives on,
+   * so the position does not change when the surface moves. A script that
+   * drags a surface needs this pair: the surface local coordinates move
+   * with the surface, so a position that is built from them drifts.
+   */
+  readonly absoluteX: number;
+  readonly absoluteY: number;
+
+  /**
+   * How far the pointer moved since the last pointer event.
+   *
+   * The movement comes from the relative pointer, so it does not depend on
+   * where the surface is. This is what a drag is built from: add it to the
+   * place of the surface on every `pointermove`.
+   */
+  readonly movementX: number;
+  readonly movementY: number;
+
   /** DOM-style button index: 0 = left, 1 = middle, 2 = right. */
   readonly button: number;
   /** DOM-style pressed-button bit mask. */
@@ -133,6 +154,10 @@ declare class WidgetEvent {
 interface WidgetEventInit {
   x: number;
   y: number;
+  absoluteX: number;
+  absoluteY: number;
+  movementX: number;
+  movementY: number;
   button: number;
   buttons: number;
   width: number;

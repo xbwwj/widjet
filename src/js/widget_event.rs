@@ -16,6 +16,12 @@ pub struct WidgetEvent {
     pub kind: String,
     x: f64,
     y: f64,
+    /// The position of the pointer in the frame of the output.
+    absolute_x: f64,
+    absolute_y: f64,
+    /// How far the pointer moved since the last pointer event.
+    movement_x: f64,
+    movement_y: f64,
     button: u32,
     buttons: u32,
     width: u32,
@@ -31,10 +37,15 @@ pub struct WidgetEvent {
 
 impl WidgetEvent {
     /// Build an event for a native delivery.
+    #[allow(clippy::too_many_arguments)]
     pub fn native(
         kind: &str,
         x: f64,
         y: f64,
+        absolute_x: f64,
+        absolute_y: f64,
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
         width: u32,
@@ -46,6 +57,10 @@ impl WidgetEvent {
             kind: kind.to_string(),
             x,
             y,
+            absolute_x,
+            absolute_y,
+            movement_x,
+            movement_y,
             button,
             buttons,
             width,
@@ -67,10 +82,14 @@ impl WidgetEvent {
     /// `new WidgetEvent(type, init?)`
     #[qjs(constructor)]
     fn js_new(ctx: Ctx<'_>, kind: String, init: Opt<Object<'_>>) -> rquickjs::Result<Self> {
-        let mut event = Self::native(&kind, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0);
+        let mut event = Self::native(&kind, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0);
         if let Some(init) = init.0 {
             event.x = init.get::<_, Option<f64>>("x")?.unwrap_or(0.0);
             event.y = init.get::<_, Option<f64>>("y")?.unwrap_or(0.0);
+            event.absolute_x = init.get::<_, Option<f64>>("absoluteX")?.unwrap_or(event.x);
+            event.absolute_y = init.get::<_, Option<f64>>("absoluteY")?.unwrap_or(event.y);
+            event.movement_x = init.get::<_, Option<f64>>("movementX")?.unwrap_or(0.0);
+            event.movement_y = init.get::<_, Option<f64>>("movementY")?.unwrap_or(0.0);
             event.button = init.get::<_, Option<u32>>("button")?.unwrap_or(0);
             event.buttons = init.get::<_, Option<u32>>("buttons")?.unwrap_or(0);
             event.width = init.get::<_, Option<u32>>("width")?.unwrap_or(0);
@@ -104,6 +123,38 @@ impl WidgetEvent {
     #[qjs(get, rename = "clientY")]
     fn client_y(&self) -> f64 {
         self.y
+    }
+
+    /// The position of the pointer in the frame of the output.
+    ///
+    /// The origin is the top left corner of the output the surface lives on,
+    /// so the position does not change when the surface moves.
+    #[qjs(get, rename = "absoluteX")]
+    fn absolute_x(&self) -> f64 {
+        self.absolute_x
+    }
+
+    /// The position of the pointer in the frame of the output.
+    #[qjs(get, rename = "absoluteY")]
+    fn absolute_y(&self) -> f64 {
+        self.absolute_y
+    }
+
+    /// How far the pointer moved since the last pointer event.
+    ///
+    /// The movement comes from the relative pointer, so it does not depend
+    /// on where the surface is. A script that drags a surface adds this to
+    /// the place of the surface: the local coordinates move with the
+    /// surface, so a place built from them drifts.
+    #[qjs(get, rename = "movementX")]
+    fn movement_x(&self) -> f64 {
+        self.movement_x
+    }
+
+    /// How far the pointer moved since the last pointer event.
+    #[qjs(get, rename = "movementY")]
+    fn movement_y(&self) -> f64 {
+        self.movement_y
     }
 
     #[qjs(get)]

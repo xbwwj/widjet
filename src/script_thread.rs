@@ -326,22 +326,32 @@ impl<P: Platform> ScriptThread<P> {
     /// The event model is flat: a widget has no children, so entering and
     /// leaving it is reported under two names. Both are delivered, so a
     /// script may use either one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_pointer_event(
         &self,
         widget_id: WidgetId,
         kind: PointerKind,
         x: f64,
         y: f64,
+        absolute_x: f64,
+        absolute_y: f64,
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
     ) {
         for kind in pointer_event_names(kind) {
-            self.dispatch_event(widget_id, kind, x, y, button, buttons, 0, 0, 0.0);
+            self.dispatch_event(
+                widget_id, kind, x, y, absolute_x, absolute_y, movement_x, movement_y, button,
+                buttons, 0, 0, 0.0,
+            );
         }
     }
 
     pub(crate) fn dispatch_resize_event(&self, widget_id: WidgetId, width: u32, height: u32) {
-        self.dispatch_event(widget_id, "resize", 0.0, 0.0, 0, 0, width, height, 0.0);
+        self.dispatch_event(
+            widget_id, "resize", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, width, height, 0.0,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -351,6 +361,10 @@ impl<P: Platform> ScriptThread<P> {
         kind: &str,
         x: f64,
         y: f64,
+        absolute_x: f64,
+        absolute_y: f64,
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
         width: u32,
@@ -370,6 +384,10 @@ impl<P: Platform> ScriptThread<P> {
                 f64::from(height),
                 time_stamp,
                 detail,
+                absolute_x,
+                absolute_y,
+                movement_x,
+                movement_y,
             ];
             function.call::<_, bool>((widget_id, kind.to_string(), params))?;
             Ok::<_, rquickjs::Error>(())
@@ -443,12 +461,17 @@ impl<P: Platform> ScriptThread<P> {
     ///
     /// The coordinates are local to the popup surface, so the script can
     /// use them without knowing where the popup sits on the screen.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_popup_pointer(
         &self,
         popup_id: PopupId,
         kind: PointerKind,
         x: f64,
         y: f64,
+        absolute_x: f64,
+        absolute_y: f64,
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
     ) {
@@ -458,17 +481,25 @@ impl<P: Platform> ScriptThread<P> {
         };
         let size = entry.size;
         for kind in pointer_event_names(kind) {
-            self.dispatch_popup_event(popup_id, kind, x, y, button, buttons, size);
+            self.dispatch_popup_event(
+                popup_id, kind, x, y, absolute_x, absolute_y, movement_x, movement_y, button,
+                buttons, size,
+            );
         }
     }
 
     /// Deliver one event to a popup.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_popup_event(
         &self,
         popup_id: PopupId,
         kind: &str,
         x: f64,
         y: f64,
+        absolute_x: f64,
+        absolute_y: f64,
+        movement_x: f64,
+        movement_y: f64,
         button: u32,
         buttons: u32,
         size: Size,
@@ -485,6 +516,10 @@ impl<P: Platform> ScriptThread<P> {
                 f64::from(size.height),
                 time_stamp,
                 0.0,
+                absolute_x,
+                absolute_y,
+                movement_x,
+                movement_y,
             ];
             function.call::<_, bool>((popup_id, kind.to_string(), params))?;
             Ok::<_, rquickjs::Error>(())
@@ -859,9 +894,16 @@ impl<P: Platform> ScriptThread<P> {
                 kind,
                 x,
                 y,
+                absolute_x,
+                absolute_y,
+                movement_x,
+                movement_y,
                 button,
                 buttons,
-            } => self.dispatch_pointer_event(widget_id, kind, x, y, button, buttons),
+            } => self.dispatch_pointer_event(
+                widget_id, kind, x, y, absolute_x, absolute_y, movement_x, movement_y, button,
+                buttons,
+            ),
             Message::Configure {
                 widget_id,
                 width,
@@ -882,6 +924,10 @@ impl<P: Platform> ScriptThread<P> {
                     kind,
                     x,
                     y,
+                    absolute_x,
+                    absolute_y,
+                    movement_x,
+                    movement_y,
                     button,
                     buttons,
                 } => self.messages.push(
@@ -891,6 +937,10 @@ impl<P: Platform> ScriptThread<P> {
                         kind,
                         x,
                         y,
+                        absolute_x,
+                        absolute_y,
+                        movement_x,
+                        movement_y,
                         button,
                         buttons,
                     },
@@ -924,9 +974,16 @@ impl<P: Platform> ScriptThread<P> {
                     kind,
                     x,
                     y,
+                    absolute_x,
+                    absolute_y,
+                    movement_x,
+                    movement_y,
                     button,
                     buttons,
-                } => self.dispatch_popup_pointer(popup_id, kind, x, y, button, buttons),
+                } => self.dispatch_popup_pointer(
+                    popup_id, kind, x, y, absolute_x, absolute_y, movement_x, movement_y, button,
+                    buttons,
+                ),
                 PlatformEvent::PopupClosed { popup_id } => {
                     debug!("the backend closed the popup {popup_id}");
                     self.close_popup(popup_id);

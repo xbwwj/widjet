@@ -23,5 +23,5 @@ tempfile = "3"
 thiserror = "2.0.21"
 vello_cpu = { version = "0.3.0", features = ["text"] }
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

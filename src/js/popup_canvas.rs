@@ -119,7 +119,21 @@ impl<'js> PopupCanvas<'js> {
     fn dispatch_close(&self, ctx: &Ctx<'js>) {
         let event = match Class::instance(
             ctx.clone(),
-            WidgetEvent::native("close", 0.0, 0.0, 0, 0, self.width, self.height, 0.0, 0.0),
+            WidgetEvent::native(
+            "close",
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            self.width,
+            self.height,
+            0.0,
+            0.0,
+        ),
         ) {
             Ok(event) => event,
             Err(error) => {
@@ -294,7 +308,7 @@ impl<'js> PopupCanvas<'js> {
     /// `__widjet_dispatch_popup` bridge.
     ///
     /// `params` is
-    /// `[x, y, button, buttons, width, height, timeStamp, detail]`.
+    /// `[x, y, button, buttons, width, height, timeStamp, detail, absoluteX, absoluteY, movementX, movementY]`.
     #[qjs(rename = "__dispatchEvent")]
     fn dispatch_native(&self, ctx: Ctx<'js>, kind: String, params: Vec<f64>) -> bool {
         if self.closed.get() && kind != "close" {
@@ -314,6 +328,10 @@ impl<'js> PopupCanvas<'js> {
                 &kind,
                 get(0),
                 get(1),
+                get(8),
+                get(9),
+                get(10),
+                get(11),
                 get(2) as u32,
                 get(3) as u32,
                 get(4) as u32,

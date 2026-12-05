@@ -550,7 +550,7 @@ impl<'js> WidgetCanvas<'js> {
     /// `__widjet_dispatch` bridge.
     ///
     /// `params` is
-    /// `[x, y, button, buttons, width, height, timeStamp, detail]`.
+    /// `[x, y, button, buttons, width, height, timeStamp, detail, absoluteX, absoluteY, movementX, movementY]`.
     #[qjs(rename = "__dispatchEvent")]
     fn dispatch_native(&self, ctx: Ctx<'js>, kind: String, params: Vec<f64>) -> bool {
         let get = |index: usize| params.get(index).copied().unwrap_or(0.0);
@@ -560,6 +560,10 @@ impl<'js> WidgetCanvas<'js> {
                 &kind,
                 get(0),
                 get(1),
+                get(8),
+                get(9),
+                get(10),
+                get(11),
                 get(2) as u32,
                 get(3) as u32,
                 get(4) as u32,
