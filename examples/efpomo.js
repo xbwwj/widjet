@@ -1,3 +1,4 @@
+#!/usr/bin/env widjet
 /// <reference path="../widjet.d.ts" />
 
 // A pomodoro timer for a Wayland desktop.
@@ -60,7 +61,7 @@ const BIG_BLOCK_OFFSET_Y = 0;
 /** The size of the topic on the first docked line, the bigger one. */
 const SMALL_TOPIC_SIZE = 28;
 /** The size of the time on the second docked line, the smaller one. */
-const SMALL_TIME_SIZE = 18;
+const SMALL_TIME_SIZE = 12;
 /** The gap between the two docked lines. */
 const SMALL_STACK_GAP = 4;
 
@@ -217,7 +218,7 @@ function topicFont(big) {
 /** The font of the clock line in the given layout. */
 function timeFont(big) {
   return big
-    ? `700 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`
+    ? `900 ${BIG_TIME_SIZE}px ${FONT_FAMILY}`
     : `700 ${SMALL_TIME_SIZE}px ${FONT_FAMILY}`;
 }
 
